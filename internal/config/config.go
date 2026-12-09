@@ -3,9 +3,12 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"text/template"
+	"text/template/parse"
 
 	"go.yaml.in/yaml/v4"
 )
@@ -75,6 +78,7 @@ func Save(path string, c *Config) error {
 		return fmt.Errorf("write config temp: %w", err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Errorf("replace config: %w", err)
 	}
 	return nil
@@ -99,7 +103,22 @@ func (c *Config) Validate() error {
 		if n.Command == "" {
 			return fmt.Errorf("nodes[%d].command is required", i)
 		}
-		if !strings.Contains(n.Command, "{{.Input}}") || !strings.Contains(n.Command, "{{.Output}}") {
+		tmpl, err := template.New("command").Funcs(template.FuncMap{
+			"quote": func(s string) string { return s },
+		}).Parse(n.Command)
+		if err != nil {
+			return fmt.Errorf("nodes[%d].command invalid template: %w", i, err)
+		}
+		var dryRun strings.Builder
+		if err := tmpl.Execute(&dryRun, struct {
+			Input  string
+			Output string
+		}{Input: "in", Output: "out"}); err != nil {
+			return fmt.Errorf("nodes[%d].command template execution failed: %w", i, err)
+		}
+		seenFields := make(map[string]bool)
+		collectTemplateFields(tmpl.Tree.Root, seenFields)
+		if !seenFields["Input"] || !seenFields["Output"] {
 			return fmt.Errorf("nodes[%d].command must contain {{.Input}} and {{.Output}} placeholders", i)
 		}
 		if n.MaxConcurrent <= 0 {
@@ -112,15 +131,69 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+func collectTemplateFields(node parse.Node, seen map[string]bool) {
+	if node == nil {
+		return
+	}
+	switch n := node.(type) {
+	case *parse.ListNode:
+		if n == nil {
+			return
+		}
+		for _, child := range n.Nodes {
+			collectTemplateFields(child, seen)
+		}
+	case *parse.ActionNode:
+		collectTemplateFields(n.Pipe, seen)
+	case *parse.PipeNode:
+		if n == nil {
+			return
+		}
+		for _, decl := range n.Decl {
+			collectTemplateFields(decl, seen)
+		}
+		for _, cmd := range n.Cmds {
+			collectTemplateFields(cmd, seen)
+		}
+	case *parse.CommandNode:
+		for _, arg := range n.Args {
+			collectTemplateFields(arg, seen)
+		}
+	case *parse.FieldNode:
+		if len(n.Ident) > 0 {
+			seen[n.Ident[0]] = true
+		}
+	case *parse.IfNode:
+		collectTemplateFields(n.Pipe, seen)
+		collectTemplateFields(n.List, seen)
+		collectTemplateFields(n.ElseList, seen)
+	case *parse.RangeNode:
+		collectTemplateFields(n.Pipe, seen)
+		collectTemplateFields(n.List, seen)
+		collectTemplateFields(n.ElseList, seen)
+	case *parse.WithNode:
+		collectTemplateFields(n.Pipe, seen)
+		collectTemplateFields(n.List, seen)
+		collectTemplateFields(n.ElseList, seen)
+	case *parse.TemplateNode:
+		collectTemplateFields(n.Pipe, seen)
+	}
+}
+
 func IsLocalAddress(addr string) bool {
 	a := strings.ToLower(strings.TrimSpace(addr))
-	if a == "localhost" || a == "127.0.0.1" || a == "::1" {
+	if a == "" {
+		return false
+	}
+	host := a
+	if h, _, err := net.SplitHostPort(a); err == nil {
+		host = h
+	} else if strings.HasPrefix(a, "[") && strings.HasSuffix(a, "]") {
+		host = a[1 : len(a)-1]
+	} else if strings.HasPrefix(a, "::1:") {
 		return true
 	}
-	if strings.HasPrefix(a, "localhost:") || strings.HasPrefix(a, "127.0.0.1:") || strings.HasPrefix(a, "::1:") {
-		return true
-	}
-	return false
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
 func expandHome(p string) string {

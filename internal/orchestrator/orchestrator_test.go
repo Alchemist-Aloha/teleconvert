@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"text/template"
 	"time"
@@ -702,5 +704,471 @@ func TestOrchestratorInterruptRecoversPIDFromFile(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for SignalTERM")
+	}
+}
+
+type flexWorker struct {
+	node          config.Node
+	heartbeatFunc func(ctx context.Context) error
+	checkCmdFunc  func(ctx context.Context, cmd string) error
+	uploadFunc    func(ctx context.Context, local, remote string) (string, error)
+	md5Func       func(ctx context.Context, path string) (string, error)
+	startFunc     func(ctx context.Context, command, pidFile, exitFile, stderrLog string) (int, error)
+	waitFunc      func(ctx context.Context, pid int, exitFile, stderrLog string, pollInterval time.Duration, stderrSink io.Writer) (int, error)
+	readPIDFunc   func(ctx context.Context, pidFile string) (int, error)
+	removeFunc    func(ctx context.Context, paths ...string) error
+	signalFunc    func(ctx context.Context, pid int) error
+}
+
+func (f *flexWorker) Node() config.Node { return f.node }
+func (f *flexWorker) Heartbeat(ctx context.Context) error {
+	if f.heartbeatFunc != nil {
+		return f.heartbeatFunc(ctx)
+	}
+	return nil
+}
+func (f *flexWorker) CheckCommand(ctx context.Context, cmd string) error {
+	if f.checkCmdFunc != nil {
+		return f.checkCmdFunc(ctx, cmd)
+	}
+	return nil
+}
+func (f *flexWorker) EnsureDir(ctx context.Context, dir string) error {
+	return os.MkdirAll(dir, 0o755)
+}
+func (f *flexWorker) IsProcessRunning(ctx context.Context, pid int) (bool, error) { return false, nil }
+func (f *flexWorker) FileExistsNonZero(ctx context.Context, path string) (bool, error) {
+	return true, nil
+}
+func (f *flexWorker) Download(ctx context.Context, remote, local string) error {
+	return os.WriteFile(local, []byte("out"), 0o644)
+}
+func (f *flexWorker) ReadPID(ctx context.Context, pidFile string) (int, error) {
+	if f.readPIDFunc != nil {
+		return f.readPIDFunc(ctx, pidFile)
+	}
+	return 0, nil
+}
+func (f *flexWorker) UploadAtomic(ctx context.Context, local, remote string) (string, error) {
+	if f.uploadFunc != nil {
+		return f.uploadFunc(ctx, local, remote)
+	}
+	data, err := os.ReadFile(local)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(remote), 0o755); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(remote, data, 0o644); err != nil {
+		return "", err
+	}
+	return remote + ".part", nil
+}
+func (f *flexWorker) MD5(ctx context.Context, path string) (string, error) {
+	if f.md5Func != nil {
+		return f.md5Func(ctx, path)
+	}
+	return fileMD5(path)
+}
+func (f *flexWorker) StartCommand(ctx context.Context, command, pidFile, exitFile, stderrLog string) (int, error) {
+	if f.startFunc != nil {
+		return f.startFunc(ctx, command, pidFile, exitFile, stderrLog)
+	}
+	return 42, nil
+}
+func (f *flexWorker) WaitForExit(ctx context.Context, pid int, exitFile, stderrLog string, pollInterval time.Duration, stderrSink io.Writer) (int, error) {
+	if f.waitFunc != nil {
+		return f.waitFunc(ctx, pid, exitFile, stderrLog, pollInterval, stderrSink)
+	}
+	return 0, nil
+}
+func (f *flexWorker) Remove(ctx context.Context, paths ...string) error {
+	if f.removeFunc != nil {
+		return f.removeFunc(ctx, paths...)
+	}
+	return nil
+}
+func (f *flexWorker) SignalTERM(ctx context.Context, pid int) error {
+	if f.signalFunc != nil {
+		return f.signalFunc(ctx, pid)
+	}
+	return nil
+}
+
+func TestExtractExecutableAndBuildSlots(t *testing.T) {
+	cases := []struct {
+		cmd  string
+		want string
+	}{
+		{"ffmpeg -i {{.Input}} {{.Output}}", "ffmpeg"},
+		{"CUDA_VISIBLE_DEVICES=0 ffmpeg -i {{.Input}} {{.Output}}", "ffmpeg"},
+		{"FOO='bar baz' '/opt/my tools/ffmpeg' -i {{.Input}} {{.Output}}", "/opt/my tools/ffmpeg"},
+		{"   ", ""},
+		{"ONLY=1", ""},
+	}
+	for _, tc := range cases {
+		if got := extractExecutable(tc.cmd); got != tc.want {
+			t.Errorf("extractExecutable(%q) = %q, want %q", tc.cmd, got, tc.want)
+		}
+	}
+
+	var checked []string
+	cfg := &config.Config{
+		Nodes: []config.Node{
+			{
+				Name:          "env-node",
+				Address:       "localhost",
+				Command:       "CUDA_VISIBLE_DEVICES=0 ffmpeg -i {{.Input}} {{.Output}}",
+				MaxConcurrent: 1,
+				TmpDir:        "/tmp",
+			},
+			{
+				Name:          "quoted-node",
+				Address:       "localhost",
+				Command:       "'/opt/my tools/ffmpeg' -i {{.Input}} {{.Output}}",
+				MaxConcurrent: 1,
+				TmpDir:        "/tmp",
+			},
+			{
+				Name:          "blank-node",
+				Address:       "localhost",
+				Command:       "   ",
+				MaxConcurrent: 1,
+				TmpDir:        "/tmp",
+			},
+		},
+	}
+	o := New(Options{})
+	o.workerFactory = func(node config.Node, vlog func(string, ...any)) worker.Worker {
+		return &flexWorker{
+			node: node,
+			checkCmdFunc: func(ctx context.Context, cmd string) error {
+				checked = append(checked, cmd)
+				return nil
+			},
+		}
+	}
+	slots, err := o.buildSlots(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("buildSlots: %v", err)
+	}
+	if len(slots) != 2 {
+		t.Fatalf("expected 2 healthy slots, got %d", len(slots))
+	}
+	if len(checked) != 2 || checked[0] != "ffmpeg" || checked[1] != "/opt/my tools/ffmpeg" {
+		t.Fatalf("checked commands = %#v", checked)
+	}
+}
+
+func TestOrchestratorRunReturnsErrorWhenJobsFail(t *testing.T) {
+	for _, continueOnErr := range []bool{true, false} {
+		name := fmt.Sprintf("continueOnErr=%v", continueOnErr)
+		t.Run(name, func(t *testing.T) {
+			tmpdir := t.TempDir()
+			inputDir := filepath.Join(tmpdir, "input")
+			if err := os.MkdirAll(inputDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range []string{"a.mp4", "b.mp4"} {
+				if err := os.WriteFile(filepath.Join(inputDir, f), []byte("data"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfgPath := filepath.Join(tmpdir, "config.yaml")
+			cfgYAML := fmt.Sprintf(`nodes:
+  - name: "w1"
+    address: "localhost"
+    command: "ffmpeg -i {{.Input}} {{.Output}}"
+    max_concurrent: 1
+    tmp_dir: %q
+`, filepath.Join(tmpdir, "tmp"))
+			if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			var attempts atomic.Int32
+			o := New(Options{
+				ConfigPath:    cfgPath,
+				InputPath:     inputDir,
+				PollInterval:  10 * time.Millisecond,
+				ContinueOnErr: continueOnErr,
+			})
+			o.sigNotify = func(c chan<- os.Signal, sig ...os.Signal) {}
+			o.workerFactory = func(node config.Node, vlog func(string, ...any)) worker.Worker {
+				return &flexWorker{
+					node: node,
+					waitFunc: func(ctx context.Context, pid int, exitFile, stderrLog string, pollInterval time.Duration, stderrSink io.Writer) (int, error) {
+						attempts.Add(1)
+						return 1, nil
+					},
+				}
+			}
+
+			err := o.Run(context.Background())
+			if err == nil {
+				t.Fatal("expected Run to return an error when jobs fail")
+			}
+			if continueOnErr && attempts.Load() != 2 {
+				t.Fatalf("expected both jobs attempted with continueOnErr=true, got %d", attempts.Load())
+			}
+			if !continueOnErr && attempts.Load() != 1 {
+				t.Fatalf("expected 1 job attempted with continueOnErr=false, got %d", attempts.Load())
+			}
+		})
+	}
+}
+
+func TestOrchestratorRunInterruptWaitsForInFlightAndPreservesSource(t *testing.T) {
+	runInterruptCase := func(t *testing.T, triggerViaSignal bool) {
+		t.Helper()
+		tmpdir := t.TempDir()
+		inputDir := filepath.Join(tmpdir, "input")
+		if err := os.MkdirAll(inputDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fileA := filepath.Join(inputDir, "a.mp4")
+		fileB := filepath.Join(inputDir, "b.mp4")
+		for _, p := range []string{fileA, fileB} {
+			if err := os.WriteFile(p, []byte("source"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfgPath := filepath.Join(tmpdir, "config.yaml")
+		cfgYAML := fmt.Sprintf(`nodes:
+  - name: "remote-w"
+    address: "192.0.2.10:22"
+    user: "u"
+    ssh_key: "/k"
+    command: "ffmpeg -i {{.Input}} {{.Output}}"
+    max_concurrent: 2
+    tmp_dir: %q
+`, filepath.Join(tmpdir, "rtmp"))
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		encodingStarted := make(chan struct{})
+		uploadingStarted := make(chan struct{})
+		var signalCalled atomic.Bool
+		var removeCalls atomic.Int32
+		var activeWorkers atomic.Int32
+
+		sigReady := make(chan chan<- os.Signal, 1)
+		o := New(Options{
+			ConfigPath:    cfgPath,
+			InputPath:     inputDir,
+			DeleteSource:  true,
+			PollInterval:  10 * time.Millisecond,
+			ContinueOnErr: true,
+		})
+		o.sigNotify = func(c chan<- os.Signal, sig ...os.Signal) {
+			sigReady <- c
+		}
+
+		var uploadCount atomic.Int32
+		o.workerFactory = func(node config.Node, vlog func(string, ...any)) worker.Worker {
+			return &flexWorker{
+				node: node,
+				uploadFunc: func(ctx context.Context, local, remote string) (string, error) {
+					n := uploadCount.Add(1)
+					if n == 2 {
+						activeWorkers.Add(1)
+						defer activeWorkers.Add(-1)
+						close(uploadingStarted)
+						<-ctx.Done()
+						return remote + ".part", ctx.Err()
+					}
+					data, err := os.ReadFile(local)
+					if err != nil {
+						return "", err
+					}
+					if err := os.WriteFile(remote, data, 0o644); err != nil {
+						return "", err
+					}
+					return remote + ".part", nil
+				},
+				waitFunc: func(ctx context.Context, pid int, exitFile, stderrLog string, pollInterval time.Duration, stderrSink io.Writer) (int, error) {
+					activeWorkers.Add(1)
+					defer activeWorkers.Add(-1)
+					close(encodingStarted)
+					<-ctx.Done()
+					return 0, ctx.Err()
+				},
+				signalFunc: func(ctx context.Context, pid int) error {
+					signalCalled.Store(true)
+					return nil
+				},
+				removeFunc: func(ctx context.Context, paths ...string) error {
+					removeCalls.Add(1)
+					return nil
+				},
+			}
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- o.Run(ctx)
+		}()
+
+		capturedSigCh := <-sigReady
+		<-encodingStarted
+		<-uploadingStarted
+		if triggerViaSignal {
+			capturedSigCh <- syscall.SIGINT
+		} else {
+			cancel()
+		}
+
+		var runErr error
+		select {
+		case runErr = <-errCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Run to exit after interrupt")
+		}
+		if runErr == nil || !strings.Contains(runErr.Error(), "interrupted") {
+			t.Fatalf("expected interrupt error, got %v", runErr)
+		}
+		if activeWorkers.Load() != 0 {
+			t.Fatalf("worker goroutines still active after Run returned: %d", activeWorkers.Load())
+		}
+		if !signalCalled.Load() {
+			t.Fatal("expected SignalTERM to be called on encoding job")
+		}
+		if removeCalls.Load() == 0 {
+			t.Fatal("expected temporary files to be removed on interrupt")
+		}
+		for _, p := range []string{fileA, fileB} {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("source file %s must be preserved on interrupt: %v", p, err)
+			}
+		}
+		ld, err := ledger.New(inputDir)
+		if err != nil {
+			t.Fatalf("load ledger: %v", err)
+		}
+		for _, p := range []string{fileA, fileB} {
+			entry, ok := ld.Get(p)
+			if !ok || entry.Status != ledger.StatusPending {
+				t.Fatalf("expected %s pending in ledger, got %+v (ok=%v)", p, entry, ok)
+			}
+		}
+	}
+
+	t.Run("signal", func(t *testing.T) { runInterruptCase(t, true) })
+	t.Run("context cancel", func(t *testing.T) { runInterruptCase(t, false) })
+}
+
+func TestOrchestratorRunInterruptDuringBuildSlots(t *testing.T) {
+	tmpdir := t.TempDir()
+	inputFile := filepath.Join(tmpdir, "video.mp4")
+	if err := os.WriteFile(inputFile, []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(tmpdir, "config.yaml")
+	cfgYAML := `nodes:
+  - name: "w1"
+    address: "localhost"
+    command: "ffmpeg -i {{.Input}} {{.Output}}"
+`
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	inHeartbeat := make(chan struct{})
+	sigReady := make(chan chan<- os.Signal, 1)
+	o := New(Options{ConfigPath: cfgPath, InputPath: inputFile})
+	o.sigNotify = func(c chan<- os.Signal, sig ...os.Signal) {
+		sigReady <- c
+	}
+	o.workerFactory = func(node config.Node, vlog func(string, ...any)) worker.Worker {
+		return &flexWorker{
+			node: node,
+			heartbeatFunc: func(ctx context.Context) error {
+				close(inHeartbeat)
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		}
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- o.Run(context.Background())
+	}()
+
+	capturedSigCh := <-sigReady
+	<-inHeartbeat
+	capturedSigCh <- os.Interrupt
+
+	select {
+	case err := <-errCh:
+		if err == nil || !strings.Contains(err.Error(), "interrupted") {
+			t.Fatalf("expected interrupt error, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Run to abort during buildSlots")
+	}
+}
+
+func TestCleanKillWithoutPIDStillCleansTempFiles(t *testing.T) {
+	tmpdir := t.TempDir()
+	outPath := filepath.Join(tmpdir, "converted", "movie.mkv")
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	localTmp := outPath + ".tmp"
+	if err := os.WriteFile(localTmp, []byte("partial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var removed []string
+	mw := &mockWorker{
+		node: config.Node{Name: "remote", Address: "192.0.2.1:22", TmpDir: "/rtmp"},
+		removeFunc: func(ctx context.Context, paths ...string) error {
+			removed = append(removed, paths...)
+			return nil
+		},
+	}
+	// mockWorker.ReadPID returns 1, so use flexWorker whose ReadPID returns 0.
+	fw := &flexWorker{
+		node:       mw.node,
+		removeFunc: mw.removeFunc,
+	}
+
+	job := discovery.Job{InputPath: filepath.Join(tmpdir, "movie.mp4"), OutputPath: outPath}
+	active := map[string]activeProc{
+		job.InputPath: {
+			job:  job,
+			part: "/rtmp/job.part",
+			sl: slot{
+				w:         fw,
+				node:      fw.node,
+				pidFile:   "/rtmp/job.pid",
+				exitFile:  "/rtmp/job.exit",
+				stderrLog: "/rtmp/job.log",
+			},
+		},
+	}
+	var activeMu sync.Mutex
+	o := New(Options{})
+	ld, _ := ledger.New(tmpdir)
+
+	o.cleanKill(context.Background(), ld, &activeMu, active)
+
+	remoteInput, remoteOutput := remoteJobPaths("/rtmp", job)
+	for _, want := range []string{"/rtmp/job.part", remoteInput, remoteOutput, "/rtmp/job.pid", "/rtmp/job.exit", "/rtmp/job.log"} {
+		if !containsString(removed, want) {
+			t.Errorf("expected %s to be removed even without PID; removed=%v", want, removed)
+		}
+	}
+	if _, err := os.Stat(localTmp); !os.IsNotExist(err) {
+		t.Errorf("expected local temp %s to be deleted", localTmp)
+	}
+	entry, ok := ld.Get(job.InputPath)
+	if !ok || entry.Status != ledger.StatusPending || entry.LastError != "interrupted" {
+		t.Fatalf("unexpected ledger entry: %+v (ok=%v)", entry, ok)
 	}
 }

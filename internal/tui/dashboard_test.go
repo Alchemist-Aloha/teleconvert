@@ -2,10 +2,12 @@ package tui
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -280,4 +282,295 @@ func TestPanelRowRemovesEmbeddedNewlines(t *testing.T) {
 	if !strings.Contains(got, "beforeafter") {
 		t.Fatalf("panel content was not preserved: %q", got)
 	}
+}
+
+func TestWorkersPanelScrollsToKeepSelectedVisible(t *testing.T) {
+	d := New(nil, &bytes.Buffer{})
+	for i := 0; i < 8; i++ {
+		d.RegisterWorker(fmt.Sprintf("node#%d", i), "node")
+	}
+	d.selected = 6
+
+	d.mu.Lock()
+	frame := d.renderFrameLocked(80, 24, time.UnixMilli(0))
+	d.mu.Unlock()
+
+	if !strings.Contains(frame, "Workers [") || !strings.Contains(frame, "/8]") {
+		t.Fatalf("expected worker viewport range header, got frame:\n%s", frame)
+	}
+	if !strings.Contains(frame, "node#6") || !strings.Contains(frame, "\x1b[7m>\x1b[0m node#6") {
+		t.Fatalf("expected selected node#6 with marker in frame:\n%s", frame)
+	}
+}
+
+func TestIdleAndFailedWorkersDoNotPulseOrTickETA(t *testing.T) {
+	d := New(nil, &bytes.Buffer{})
+	d.RegisterWorker("idle#0", "node")
+	d.RegisterWorker("fail#1", "node")
+	d.RegisterWorker("fail#2", "node")
+	d.RegisterWorker("dl#3", "node")
+
+	d.workerByID["fail#1"].status = "failed"
+	d.workerByID["fail#1"].finished = time.Unix(100, 0)
+
+	d.workerByID["fail#2"].status = "failed"
+	d.workerByID["fail#2"].progressKnown = true
+	d.workerByID["fail#2"].progress = 40
+	d.workerByID["fail#2"].encodingStarted = time.Unix(90, 0)
+	d.workerByID["fail#2"].finished = time.Unix(100, 0)
+
+	d.workerByID["dl#3"].status = "downloading"
+	d.workerByID["dl#3"].progressKnown = true
+	d.workerByID["dl#3"].progress = 50
+	d.workerByID["dl#3"].encodingStarted = time.Unix(90, 0)
+
+	d.mu.Lock()
+	frame1 := d.renderFrameLocked(100, 24, time.UnixMilli(0))
+	frame2 := d.renderFrameLocked(100, 24, time.UnixMilli(300))
+	d.mu.Unlock()
+
+	if frame1 != frame2 {
+		t.Fatalf("idle/failed/downloading workers changed between ticks:\n---1---\n%s\n---2---\n%s", frame1, frame2)
+	}
+	for _, row := range strings.Split(strings.TrimSuffix(frame1, "\r\n"), "\r\n") {
+		if strings.Contains(row, "idle#0") {
+			if strings.Contains(row, "--.-%") || strings.Contains(row, "ETA") || strings.Contains(row, "=") {
+				t.Fatalf("idle row should not show pulse, --.-%%, or ETA: %q", row)
+			}
+		}
+		if strings.Contains(row, "fail#2") && strings.Contains(row, "ETA") {
+			t.Fatalf("failed row should not show ETA: %q", row)
+		}
+		if strings.Contains(row, "dl#3") && strings.Contains(row, "ETA") {
+			t.Fatalf("downloading row should not show ETA: %q", row)
+		}
+	}
+	if eta := etaLabel(d.workerByID["fail#2"], time.Unix(200, 0)); eta != "" {
+		t.Fatalf("expected empty ETA for finished/failed worker, got %q", eta)
+	}
+	if eta := etaLabel(d.workerByID["dl#3"], time.Unix(200, 0)); eta != "" {
+		t.Fatalf("expected empty ETA for downloading worker, got %q", eta)
+	}
+}
+
+func TestUntrustedEscapesAndCJKPreservePanelBorders(t *testing.T) {
+	d := New(nil, &bytes.Buffer{})
+	d.RegisterWorker("node#0", "node")
+	d.JobStarted("node#0", "/media/测试视频文件名称很长_\x1b]0;pwn\x07\x1b[31m\x1bc\x1bM\u009b31m.mkv")
+	d.Event("event \x1b]0;title\x07 \x1bc \x1bM \u009b31m 测试视频文件名称很长")
+	_, _ = d.WorkerWriter("node#0").Write([]byte("log \x1b]0;x\x1b\\ \x1b[31m \u009b32m 测试日志内容很长\n"))
+
+	const width = 60
+	d.mu.Lock()
+	frame := d.renderFrameLocked(width, 24, time.Unix(100, 0))
+	d.mu.Unlock()
+
+	for _, forbidden := range []string{"\x1b]", "\x1bc", "\x1bM", "\u009b", "\x1b[31m", "\x1b[32m", "\x07"} {
+		if strings.Contains(frame, forbidden) {
+			t.Fatalf("frame leaked escape %q:\n%s", forbidden, frame)
+		}
+	}
+	rows := strings.Split(strings.TrimSuffix(frame, "\r\n"), "\r\n")
+	for i, row := range rows {
+		trimmed := strings.TrimSuffix(row, "\x1b[K")
+		if strings.HasPrefix(trimmed, "│") || strings.HasPrefix(trimmed, "┌") || strings.HasPrefix(trimmed, "└") {
+			if got := visibleWidth(trimmed); got != width {
+				t.Fatalf("row %d cell width = %d, want %d: %q", i, got, width, trimmed)
+			}
+		}
+	}
+
+	var pbuf strings.Builder
+	writePanelRow(&pbuf, "prefix \x1b]0;t\x07\x1bc\u009b31m 测试视频文件名称很长.mkv", 24)
+	prow := strings.TrimSuffix(strings.TrimSuffix(pbuf.String(), "\r\n"), "\x1b[K")
+	if visibleWidth(prow) != 24 {
+		t.Fatalf("writePanelRow cell width = %d, want 24: %q", visibleWidth(prow), prow)
+	}
+	if strings.Contains(prow, "\x1b") || strings.Contains(prow, "\u009b") {
+		t.Fatalf("writePanelRow leaked escape: %q", prow)
+	}
+
+	wrapped := wrapLine("测试视频文件名称很长无空格", 10)
+	if len(wrapped) < 2 {
+		t.Fatalf("expected CJK line to wrap: %#v", wrapped)
+	}
+	for _, wline := range wrapped {
+		if visibleWidth(wline) > 10 {
+			t.Fatalf("wrapped CJK line exceeds width 10 (%d): %q", visibleWidth(wline), wline)
+		}
+	}
+}
+
+func TestTruncateStyledPreservesSelectionHighlightAndClosesStyle(t *testing.T) {
+	var out strings.Builder
+	writePanelRow(&out, "\x1b[7m>\x1b[0m very long filename that must truncate", 24)
+	row := strings.TrimSuffix(strings.TrimSuffix(out.String(), "\r\n"), "\x1b[K")
+	if !strings.Contains(row, "\x1b[7m>\x1b[0m") {
+		t.Fatalf("expected selection highlight preserved, got %q", row)
+	}
+	if visibleWidth(row) != 24 {
+		t.Fatalf("row width = %d, want 24: %q", visibleWidth(row), row)
+	}
+
+	unclosed := truncateStyled("\x1b[36mvery long styled text", 8)
+	if !strings.HasSuffix(unclosed, "\x1b[0m") {
+		t.Fatalf("expected truncated styled string to reset style, got %q", unclosed)
+	}
+	if visibleWidth(unclosed) != 8 {
+		t.Fatalf("unclosed truncated width = %d, want 8", visibleWidth(unclosed))
+	}
+
+	// Tiny widths must not panic.
+	if got := truncateStyled("abc", 0); got != "" {
+		t.Fatalf("expected empty for width 0, got %q", got)
+	}
+	var tiny strings.Builder
+	writePanelRow(&tiny, "abc", 2)
+	writePanelTop(&tiny, "title", 2)
+	writePanelBottom(&tiny, 2)
+}
+
+func TestResizeClampsScrollbackAndFillsPane(t *testing.T) {
+	d := New(nil, &bytes.Buffer{})
+	d.RegisterWorker("node#0", "node")
+	w := d.workerByID["node#0"]
+	for i := 1; i <= 10; i++ {
+		w.lines = append(w.lines, fmt.Sprintf("line-%02d", i))
+	}
+	d.outputRows = 2
+	d.scrollSelectedToStart()
+	if w.scroll != 8 {
+		t.Fatalf("initial scroll = %d, want 8", w.scroll)
+	}
+
+	d.mu.Lock()
+	// Height 22 -> contentRows 14 -> workerRows 2 -> remaining 12 -> eventRows 6, outputRows 6.
+	frame := d.renderFrameLocked(80, 22, time.Unix(100, 0))
+	d.mu.Unlock()
+
+	if w.scroll != 4 {
+		t.Fatalf("clamped scroll = %d, want 4", w.scroll)
+	}
+	if !strings.Contains(frame, "[scrollback: 4 lines from live]") {
+		t.Fatalf("expected clamped scrollback header, got:\n%s", frame)
+	}
+	for i := 1; i <= 6; i++ {
+		want := fmt.Sprintf("line-%02d", i)
+		if !strings.Contains(frame, want) {
+			t.Fatalf("expected %s to fill taller pane, got:\n%s", want, frame)
+		}
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func TestNonInteractiveConcurrentWritesRaceAndLinePrefixing(t *testing.T) {
+	out := &syncBuffer{}
+	d := New(nil, out)
+	w := d.WorkerWriter("node#0")
+
+	_, _ = w.Write([]byte("line1\nline2\n"))
+	_, _ = w.Write([]byte("hel"))
+	_, _ = w.Write([]byte("lo\n"))
+	_, _ = w.Write([]byte("fatal err"))
+	d.JobFinished("node#0", errors.New("boom"))
+
+	got := out.String()
+	for _, want := range []string{
+		"[node#0] line1\n",
+		"[node#0] line2\n",
+		"[node#0] hello\n",
+		"[node#0] fatal err\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in non-interactive output:\n%s", want, got)
+		}
+	}
+	lines := d.workerByID["node#0"].lines
+	if len(lines) == 0 || lines[len(lines)-1] != "fatal err" {
+		t.Fatalf("expected partial line flushed to worker lines on finish, got %#v", lines)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			ww := d.WorkerWriter(fmt.Sprintf("w#%d", id))
+			for j := 0; j < 20; j++ {
+				d.Event("event %d-%d", id, j)
+				_, _ = ww.Write([]byte(fmt.Sprintf("out %d\n", j)))
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestHandleKeyInputBatchedAndEscapeSequences(t *testing.T) {
+	d := New(nil, &bytes.Buffer{})
+	d.outputRows = 3
+	for i := 0; i < 5; i++ {
+		d.RegisterWorker(fmt.Sprintf("node#%d", i), "node")
+	}
+	d.workerByID["node#2"].lines = []string{"1", "2", "3", "4", "5"}
+
+	d.handleKeyInput([]byte("jj"))
+	if d.selected != 2 {
+		t.Fatalf("after jj selected = %d, want 2", d.selected)
+	}
+
+	d.handleKeyInput([]byte("\x1b[B\x1b[B"))
+	if d.selected != 4 {
+		t.Fatalf("after batched down arrows selected = %d, want 4", d.selected)
+	}
+
+	d.handleKeyInput([]byte("\x1bOA\x1b[Z"))
+	if d.selected != 2 {
+		t.Fatalf("after SS3 up + shift-tab selected = %d, want 2", d.selected)
+	}
+
+	d.handleKeyInput([]byte("\x1bOH"))
+	if d.workerByID["node#2"].scroll != 2 {
+		t.Fatalf("after SS3 Home scroll = %d, want 2", d.workerByID["node#2"].scroll)
+	}
+	d.handleKeyInput([]byte("\x1bOF"))
+	if d.workerByID["node#2"].scroll != 0 {
+		t.Fatalf("after SS3 End scroll = %d, want 0", d.workerByID["node#2"].scroll)
+	}
+
+	// Unknown CSI sequence before 'q' should not be treated as separate commands; 'q' should quit.
+	d.handleKeyInput([]byte("\x1b[15~"))
+	select {
+	case <-d.Quit():
+		t.Fatal("unknown CSI sequence must not trigger quit")
+	default:
+	}
+
+	d.handleKeyInput([]byte("j\x03"))
+	if d.selected != 3 {
+		t.Fatalf("after j\\x03 selected = %d, want 3", d.selected)
+	}
+	select {
+	case <-d.Quit():
+	default:
+		t.Fatal("expected Ctrl-C inside batch to close Quit channel")
+	}
+
+	d.Close()
+	d.Close()
 }

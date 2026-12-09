@@ -108,11 +108,11 @@ func TestValidateDefaults(t *testing.T) {
 	cfg := &Config{
 		Nodes: []Node{
 			{
-				Name:    "test",
-				Address: "localhost",
-				Command: "ffmpeg -i {{.Input}} {{.Output}}",
+				Name:          "test",
+				Address:       "localhost",
+				Command:       "ffmpeg -i {{.Input}} {{.Output}}",
 				MaxConcurrent: 0,
-				TmpDir: "",
+				TmpDir:        "",
 			},
 		},
 	}
@@ -137,6 +137,11 @@ func TestIsLocalAddress(t *testing.T) {
 		{"::1", true},
 		{"localhost:22", true},
 		{"127.0.0.1:2222", true},
+		{"[::1]", true},
+		{"[::1]:22", true},
+		{"[::1]:2222", true},
+		{"::1:22", true},
+		{"[2001:db8::1]:22", false},
 		{"192.168.1.1", false},
 		{"example.com", false},
 		{"example.com:22", false},
@@ -184,5 +189,50 @@ func TestLoadEmptyConfig(t *testing.T) {
 	_, err := Load(configPath)
 	if err == nil {
 		t.Error("expected error for empty nodes list")
+	}
+}
+
+func TestValidateInvalidCommandTemplate(t *testing.T) {
+	cases := []struct {
+		name    string
+		command string
+		wantErr bool
+	}{
+		{
+			name:    "unclosed template",
+			command: "ffmpeg -i {{.Input}} {{.Output}} {{",
+			wantErr: true,
+		},
+		{
+			name:    "unknown field",
+			command: "ffmpeg -i {{.Input}} {{.Output}} {{.Unknown}}",
+			wantErr: true,
+		},
+		{
+			name:    "valid quote function",
+			command: "ffmpeg -i {{.Input | quote}} {{.Output}}",
+			wantErr: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{
+				Nodes: []Node{
+					{
+						Name:    "test",
+						Address: "localhost",
+						Command: tc.command,
+					},
+				},
+			}
+			err := cfg.Validate()
+			if tc.wantErr && err == nil {
+				t.Errorf("expected error for command %q, got nil", tc.command)
+			}
+			if !tc.wantErr && err != nil {
+				t.Errorf("unexpected error for command %q: %v", tc.command, err)
+			}
+		})
 	}
 }

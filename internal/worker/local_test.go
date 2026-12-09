@@ -3,8 +3,10 @@ package worker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -351,5 +353,106 @@ func TestShellQuote(t *testing.T) {
 		if got != tt.quoted {
 			t.Errorf("shellQuote(%q) = %q, want %q", tt.input, got, tt.quoted)
 		}
+	}
+}
+
+func TestLocalWorkerSignalTERMKillsChildProcessGroup(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping shell integration test in short mode")
+	}
+
+	tmpdir := t.TempDir()
+	pidFile := filepath.Join(tmpdir, "test.pid")
+	exitFile := filepath.Join(tmpdir, "test.exit")
+	stderrLog := filepath.Join(tmpdir, "test.stderr.log")
+	childPIDFile := filepath.Join(tmpdir, "child.pid")
+
+	w := NewLocal(config.Node{Name: "local", Address: "localhost", TmpDir: tmpdir}, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cmd := "sleep 30 & echo $! > " + shellQuote(childPIDFile) + "; wait"
+	pid, err := w.StartCommand(ctx, cmd, pidFile, exitFile, stderrLog)
+	if err != nil {
+		t.Fatalf("StartCommand: %v", err)
+	}
+
+	var childPID int
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(childPIDFile); err == nil {
+			if p, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && p > 0 {
+				childPID = p
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if childPID <= 0 {
+		_ = w.SignalTERM(ctx, pid)
+		t.Fatal("timed out waiting for child pid file")
+	}
+
+	if running, err := w.IsProcessRunning(ctx, childPID); err != nil || !running {
+		_ = w.SignalTERM(ctx, pid)
+		t.Fatalf("expected child pid %d to be running (running=%v, err=%v)", childPID, running, err)
+	}
+
+	if err := w.SignalTERM(ctx, pid); err != nil {
+		t.Fatalf("SignalTERM: %v", err)
+	}
+
+	waitDead := func(target int, label string) {
+		t.Helper()
+		deadBy := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadBy) {
+			running, err := w.IsProcessRunning(ctx, target)
+			if err == nil && !running {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		running, err := w.IsProcessRunning(ctx, target)
+		t.Fatalf("expected %s pid %d to stop (running=%v, err=%v)", label, target, running, err)
+	}
+	waitDead(pid, "parent")
+	waitDead(childPID, "child")
+}
+
+func TestLocalWorkerSignalTERMAlreadyExitedProcess(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping shell integration test in short mode")
+	}
+
+	tmpdir := t.TempDir()
+	pidFile := filepath.Join(tmpdir, "test.pid")
+	exitFile := filepath.Join(tmpdir, "test.exit")
+	stderrLog := filepath.Join(tmpdir, "test.stderr.log")
+
+	w := NewLocal(config.Node{Name: "local", Address: "localhost", TmpDir: tmpdir}, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pid, err := w.StartCommand(ctx, "true", pidFile, exitFile, stderrLog)
+	if err != nil {
+		t.Fatalf("StartCommand: %v", err)
+	}
+	if _, err := w.WaitForExit(ctx, pid, exitFile, stderrLog, 10*time.Millisecond, nil); err != nil {
+		t.Fatalf("WaitForExit: %v", err)
+	}
+	if err := w.SignalTERM(ctx, pid); err != nil {
+		t.Fatalf("SignalTERM on exited process returned error: %v", err)
+	}
+}
+
+func TestLocalWorkerWaitForExitRespectsCanceledContext(t *testing.T) {
+	tmpdir := t.TempDir()
+	w := NewLocal(config.Node{Name: "local", Address: "localhost", TmpDir: tmpdir}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := w.WaitForExit(ctx, 1, filepath.Join(tmpdir, "missing.exit"), filepath.Join(tmpdir, "missing.log"), 0, nil)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }

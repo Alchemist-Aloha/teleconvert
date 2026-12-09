@@ -250,6 +250,101 @@ func TestDiscoverRejectsOutputFilenameCollision(t *testing.T) {
 	}
 }
 
+func TestDiscoverSingleFileDefaultsToConvertedSubdir(t *testing.T) {
+	tmpdir := t.TempDir()
+	videoFile := filepath.Join(tmpdir, "video.mp4")
+	if err := os.WriteFile(videoFile, []byte("fake"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	jobs, _, err := Discover(videoFile, "", ".mp4")
+	if err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+	want := filepath.Join(tmpdir, "converted", "video.mp4")
+	if len(jobs) != 1 || jobs[0].OutputPath != want {
+		t.Fatalf("expected OutputPath %s, got %+v", want, jobs)
+	}
+	if jobs[0].OutputPath == jobs[0].InputPath {
+		t.Fatalf("output path %s must not equal input path", jobs[0].OutputPath)
+	}
+}
+
+func TestDiscoverRejectsInPlaceOverwrite(t *testing.T) {
+	t.Run("single file", func(t *testing.T) {
+		tmpdir := t.TempDir()
+		videoFile := filepath.Join(tmpdir, "video.mp4")
+		if err := os.WriteFile(videoFile, []byte("fake"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := Discover(videoFile, tmpdir, ".mp4")
+		if err == nil || !strings.Contains(err.Error(), "overwrite") {
+			t.Fatalf("expected overwrite error, got %v", err)
+		}
+	})
+
+	t.Run("directory", func(t *testing.T) {
+		tmpdir := t.TempDir()
+		videoFile := filepath.Join(tmpdir, "video.mp4")
+		if err := os.WriteFile(videoFile, []byte("fake"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err := Discover(tmpdir, tmpdir, ".mp4")
+		if err == nil || !strings.Contains(err.Error(), "overwrite") {
+			t.Fatalf("expected overwrite error, got %v", err)
+		}
+	})
+}
+
+func TestDiscoverSkipsRelativeAndTrailingSlashOutputDir(t *testing.T) {
+	tmpdir := t.TempDir()
+	outDir := filepath.Join(tmpdir, "out")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sourceFile := filepath.Join(tmpdir, "source.mp4")
+	convertedFile := filepath.Join(outDir, "converted.mp4")
+	for _, p := range []string{sourceFile, convertedFile} {
+		if err := os.WriteFile(p, []byte("fake"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Chdir(tmpdir)
+	jobs, _, err := Discover(".", "./out", ".mp4")
+	if err != nil {
+		t.Fatalf("discover relative output dir: %v", err)
+	}
+	if len(jobs) != 1 || jobs[0].InputPath != sourceFile {
+		t.Fatalf("expected only %s with relative output-dir, got %+v", sourceFile, jobs)
+	}
+
+	jobs, _, err = Discover(tmpdir, outDir+string(os.PathSeparator), ".mp4")
+	if err != nil {
+		t.Fatalf("discover trailing-slash output dir: %v", err)
+	}
+	if len(jobs) != 1 || jobs[0].InputPath != sourceFile {
+		t.Fatalf("expected only %s with trailing slash output-dir, got %+v", sourceFile, jobs)
+	}
+}
+
+func TestDiscoverCollisionDoesNotCreateConvertedDir(t *testing.T) {
+	tmpdir := t.TempDir()
+	for _, name := range []string{"movie.mp4", "movie.avi"} {
+		if err := os.WriteFile(filepath.Join(tmpdir, name), []byte("fake"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	_, _, err := Discover(tmpdir, "", ".mkv")
+	if err == nil {
+		t.Fatal("expected collision error")
+	}
+	if _, statErr := os.Stat(filepath.Join(tmpdir, "converted")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected converted dir not to be created on error, stat err = %v", statErr)
+	}
+}
+
 func endsWith(s, suffix string) bool {
 	return len(s) >= len(suffix) && s[len(s)-len(suffix):] == suffix
 }

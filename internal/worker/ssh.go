@@ -2,6 +2,7 @@ package worker
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"teleconvert/internal/config"
@@ -42,7 +44,7 @@ func (s *SSHWorker) Heartbeat(ctx context.Context) error {
 }
 
 func (s *SSHWorker) CheckCommand(ctx context.Context, cmd string) error {
-	_, err := s.runner(ctx, "which "+shellQuote(cmd))
+	_, err := s.runner(ctx, "command -v "+shellQuote(cmd)+" >/dev/null 2>&1")
 	return err
 }
 
@@ -71,6 +73,78 @@ func (s *SSHWorker) IsProcessRunning(ctx context.Context, pid int) (bool, error)
 	return strings.Contains(out, "RUNNING"), nil
 }
 
+func splitSSHAddress(addr string) (string, string, error) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return "", "", errors.New("ssh address is empty")
+	}
+	if host, port, err := net.SplitHostPort(addr); err == nil {
+		if port == "" {
+			port = "22"
+		}
+		return host, port, nil
+	}
+	if strings.HasPrefix(addr, "[") && strings.HasSuffix(addr, "]") {
+		host := addr[1 : len(addr)-1]
+		if host == "" {
+			return "", "", fmt.Errorf("invalid ssh address %q", addr)
+		}
+		return host, "22", nil
+	}
+	if net.ParseIP(addr) != nil {
+		return addr, "22", nil
+	}
+	if !strings.Contains(addr, ":") {
+		return addr, "22", nil
+	}
+	return "", "", fmt.Errorf("invalid ssh address %q", addr)
+}
+
+func formatRsyncTarget(user, host, remotePath string) string {
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if user != "" {
+		return fmt.Sprintf("%s@%s:%s", user, host, remotePath)
+	}
+	return fmt.Sprintf("%s:%s", host, remotePath)
+}
+
+func buildRsyncSSHCommand(sshKey, port string) string {
+	parts := []string{"ssh"}
+	if sshKey != "" {
+		parts = append(parts, "-i", shellQuote(sshKey))
+	}
+	parts = append(parts, "-p", port, "-o", "StrictHostKeyChecking=no")
+	return strings.Join(parts, " ")
+}
+
+func (s *SSHWorker) buildRsyncUploadArgs(localPath, remotePart string) ([]string, error) {
+	host, port, err := splitSSHAddress(s.node.Address)
+	if err != nil {
+		return nil, err
+	}
+	return []string{
+		"rsync", "-avz", "-s",
+		"-e", buildRsyncSSHCommand(s.node.SSHKey, port),
+		localPath,
+		formatRsyncTarget(s.node.User, host, remotePart),
+	}, nil
+}
+
+func (s *SSHWorker) buildRsyncDownloadArgs(remotePath, localPath string) ([]string, error) {
+	host, port, err := splitSSHAddress(s.node.Address)
+	if err != nil {
+		return nil, err
+	}
+	return []string{
+		"rsync", "-avz", "-s",
+		"-e", buildRsyncSSHCommand(s.node.SSHKey, port),
+		formatRsyncTarget(s.node.User, host, remotePath),
+		localPath,
+	}, nil
+}
+
 func (s *SSHWorker) UploadAtomic(ctx context.Context, localPath, remoteFinalPath string) (string, error) {
 	remotePart := remoteFinalPath + ".part"
 	// Ensure remote directory exists
@@ -78,21 +152,9 @@ func (s *SSHWorker) UploadAtomic(ctx context.Context, localPath, remoteFinalPath
 		return "", err
 	}
 
-	addr := s.node.Address
-	if !strings.Contains(addr, ":") {
-		addr += ":22"
-	}
-	host, port, _ := net.SplitHostPort(addr)
-	if port == "" {
-		port = "22"
-	}
-
-	// Use rsync for high-speed transfer
-	rsyncCmd := []string{
-		"rsync", "-avz",
-		"-e", fmt.Sprintf("ssh -i %s -p %s -o StrictHostKeyChecking=no", s.node.SSHKey, port),
-		localPath,
-		fmt.Sprintf("%s@%s:%s", s.node.User, host, remotePart),
+	rsyncCmd, err := s.buildRsyncUploadArgs(localPath, remotePart)
+	if err != nil {
+		return "", err
 	}
 
 	if s.vlog != nil {
@@ -148,7 +210,7 @@ func (s *SSHWorker) StartCommand(ctx context.Context, command, pidFile, exitFile
 	wrapped := fmt.Sprintf("set -e; rm -f %s %s; nohup setsid sh -c %s >%s 2>&1 </dev/null & pid=$!; echo $pid > %s",
 		shellQuote(pidFile),
 		shellQuote(exitFile),
-		shellQuote(command+"; ec=$?; echo $ec > "+shellQuote(exitFile)+"; exit $ec"),
+		shellQuote(command+"\nec=$?; echo $ec > "+shellQuote(exitFile)+"; exit $ec"),
 		shellQuote(stderrLog),
 		shellQuote(pidFile),
 	)
@@ -169,10 +231,16 @@ func (s *SSHWorker) StartCommand(ctx context.Context, command, pidFile, exitFile
 }
 
 func (s *SSHWorker) WaitForExit(ctx context.Context, pid int, exitFile, stderrLog string, pollInterval time.Duration, stderrSink io.Writer) (int, error) {
+	if pollInterval <= 0 {
+		pollInterval = 2 * time.Second
+	}
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	offset := int64(0)
 	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		if err := s.streamRemoteLog(ctx, stderrLog, stderrSink, &offset); err != nil {
 			return 0, err
 		}
@@ -193,7 +261,7 @@ func (s *SSHWorker) WaitForExit(ctx context.Context, pid int, exitFile, stderrLo
 	_ = s.streamRemoteLog(ctx, stderrLog, stderrSink, &offset)
 	out, err := s.runner(ctx, "cat "+shellQuote(exitFile)+" 2>/dev/null || true")
 	if err != nil {
-		return 1, nil
+		return 0, err
 	}
 	exitCode, err := strconv.Atoi(strings.TrimSpace(out))
 	if err != nil {
@@ -216,20 +284,9 @@ func (s *SSHWorker) Download(ctx context.Context, remotePath, localPath string) 
 		return err
 	}
 
-	addr := s.node.Address
-	if !strings.Contains(addr, ":") {
-		addr += ":22"
-	}
-	host, port, _ := net.SplitHostPort(addr)
-	if port == "" {
-		port = "22"
-	}
-
-	rsyncCmd := []string{
-		"rsync", "-avz",
-		"-e", fmt.Sprintf("ssh -i %s -p %s -o StrictHostKeyChecking=no", s.node.SSHKey, port),
-		fmt.Sprintf("%s@%s:%s", s.node.User, host, remotePath),
-		localPath,
+	rsyncCmd, err := s.buildRsyncDownloadArgs(remotePath, localPath)
+	if err != nil {
+		return err
 	}
 
 	if s.vlog != nil {
@@ -319,10 +376,11 @@ func (s *SSHWorker) connect(ctx context.Context) (*ssh.Client, error) {
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 		Timeout:         10 * time.Second,
 	}
-	addr := s.node.Address
-	if !strings.Contains(addr, ":") {
-		addr += ":22"
+	host, port, err := splitSSHAddress(s.node.Address)
+	if err != nil {
+		return nil, err
 	}
+	addr := net.JoinHostPort(host, port)
 	d := net.Dialer{Timeout: 10 * time.Second}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
@@ -349,6 +407,23 @@ func (s *SSHWorker) connectSFTP(ctx context.Context) (*ssh.Client, *sftp.Client,
 	return client, sftpClient, nil
 }
 
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func (s *SSHWorker) run(ctx context.Context, command string) (string, error) {
 	if s.vlog != nil {
 		s.vlog("executing remote command: %s", command)
@@ -365,7 +440,7 @@ func (s *SSHWorker) run(ctx context.Context, command string) (string, error) {
 	}
 	defer sess.Close()
 
-	var b strings.Builder
+	var b lockedBuffer
 	sess.Stdout = &b
 	sess.Stderr = &b
 

@@ -114,7 +114,48 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	}
 	o.log("Discovered %d total jobs", len(jobs))
 
-	slots, err := o.buildSlots(ctx, cfg)
+	sigCh := make(chan os.Signal, 2)
+	o.sigNotify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	setupCtx, setupCancel := context.WithCancel(ctx)
+	setupDone := make(chan struct{})
+	watcherDone := make(chan struct{})
+	var setupMu sync.Mutex
+	setupInterrupted := false
+	go func() {
+		defer close(watcherDone)
+		select {
+		case sig := <-sigCh:
+			setupMu.Lock()
+			setupInterrupted = true
+			setupMu.Unlock()
+			o.log("Received signal %s during setup; aborting...", sig)
+			setupCancel()
+		case <-o.ui.Quit():
+			setupMu.Lock()
+			setupInterrupted = true
+			setupMu.Unlock()
+			o.log("Shutdown requested during setup; aborting...")
+			setupCancel()
+		case <-setupDone:
+		}
+	}()
+
+	slots, err := o.buildSlots(setupCtx, cfg)
+	close(setupDone)
+	<-watcherDone
+	setupCancel()
+
+	setupMu.Lock()
+	wasSetupInterrupted := setupInterrupted
+	setupMu.Unlock()
+	if wasSetupInterrupted || (errors.Is(err, context.Canceled) && ctx.Err() == nil) {
+		return errors.New("conversion interrupted before completion")
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		return err
 	}
@@ -132,7 +173,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	}
 	if len(pending) == 0 {
 		o.log("All jobs already marked done in ledger. Press Ctrl-C or q to close the dashboard.")
-		o.waitForDismissal(ctx)
+		o.waitForDismissal(ctx, sigCh)
 		return nil
 	}
 
@@ -142,11 +183,8 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	}
 	o.log("%d pending jobs across %d worker slots", len(pending), len(slots))
 
-	ctx, cancel := context.WithCancel(ctx)
+	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	sigCh := make(chan os.Signal, 1)
-	o.sigNotify(sigCh, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
 
 	active := make(map[string]activeProc)
 	var activeMu sync.Mutex
@@ -157,60 +195,98 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	freeSlots := make([]slot, len(slots))
 	copy(freeSlots, slots)
 
-	for (nextIdx < len(pending) || inFlight > 0) && ctx.Err() == nil {
-		for nextIdx < len(pending) && len(freeSlots) > 0 {
-			j := pending[nextIdx]
-			nextIdx++
-			sl := freeSlots[0]
-			freeSlots = freeSlots[1:]
-			inFlight++
-			go o.runJob(ctx, j, sl, ld, &activeMu, active, results)
+	failedCount := 0
+	var firstErr error
+	interrupted := false
+	abortedOnErr := false
+
+	stopAndDrain := func() {
+		cancel()
+		killCtx, killCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		o.cleanKill(killCtx, ld, &activeMu, active)
+		killCancel()
+		for inFlight > 0 {
+			res := <-results
+			inFlight--
+			o.ui.JobFinished(res.slot.name, res.err)
+		}
+	}
+
+	for nextIdx < len(pending) || inFlight > 0 {
+		if runCtx.Err() == nil {
+			for nextIdx < len(pending) && len(freeSlots) > 0 {
+				j := pending[nextIdx]
+				nextIdx++
+				sl := freeSlots[0]
+				freeSlots = freeSlots[1:]
+				inFlight++
+				go o.runJob(runCtx, j, sl, ld, &activeMu, active, results)
+			}
 		}
 
 		select {
 		case sig := <-sigCh:
 			o.log("Received signal %s; performing clean shutdown...", sig)
-			o.cleanKill(context.Background(), ld, &activeMu, active)
-			cancel()
+			interrupted = true
+			stopAndDrain()
+			goto loopDone
 		case <-o.ui.Quit():
 			o.log("Shutdown requested; stopping active encoders...")
-			o.cleanKill(context.Background(), ld, &activeMu, active)
-			cancel()
+			interrupted = true
+			stopAndDrain()
+			goto loopDone
+		case <-runCtx.Done():
+			interrupted = true
+			stopAndDrain()
+			goto loopDone
 		case res := <-results:
 			inFlight--
 			freeSlots = append(freeSlots, res.slot)
 			o.ui.JobFinished(res.slot.name, res.err)
 			if res.err != nil {
+				failedCount++
+				if firstErr == nil {
+					firstErr = res.err
+				}
 				o.log("FAILED %s on %s: %v", res.job.InputPath, res.slot.name, res.err)
 				if !o.opts.ContinueOnErr {
-					o.cleanKill(context.Background(), ld, &activeMu, active)
-					cancel()
+					abortedOnErr = true
+					stopAndDrain()
+					goto loopDone
 				}
 			} else {
 				o.log("Done %s -> %s", res.job.InputPath, res.job.OutputPath)
 			}
-		case <-time.After(250 * time.Millisecond):
 		}
 	}
 
+loopDone:
 	if ctx.Err() != nil && !errors.Is(ctx.Err(), context.Canceled) {
 		return ctx.Err()
 	}
-
-	if nextIdx < len(pending) || inFlight > 0 {
+	if interrupted || errors.Is(ctx.Err(), context.Canceled) {
 		return errors.New("conversion interrupted before completion")
 	}
+	if abortedOnErr {
+		return fmt.Errorf("job failed: %w", firstErr)
+	}
+	if failedCount > 0 {
+		o.log("%d of %d jobs failed. Press Ctrl-C or q to close the dashboard.", failedCount, len(pending))
+		o.waitForDismissal(ctx, sigCh)
+		return fmt.Errorf("%d of %d jobs failed: %w", failedCount, len(pending), firstErr)
+	}
 	o.log("All jobs finished. Press Ctrl-C or q to close the dashboard.")
-	o.waitForDismissal(ctx)
+	o.waitForDismissal(ctx, sigCh)
 	return nil
 }
 
-func (o *Orchestrator) waitForDismissal(ctx context.Context) {
+func (o *Orchestrator) waitForDismissal(ctx context.Context, sigCh <-chan os.Signal) {
 	if !o.ui.Interactive() {
 		return
 	}
 	select {
 	case <-o.ui.Quit():
+	case <-sigCh:
 	case <-ctx.Done():
 	}
 }
@@ -241,7 +317,7 @@ func (o *Orchestrator) executeJob(ctx context.Context, job discovery.Job, sl slo
 	o.ui.JobStage(sl.name, "preparing")
 
 	if err := w.EnsureDir(ctx, node.TmpDir); err != nil {
-		_ = ld.Set(job.InputPath, ledger.StatusPending, "", "ensure tmp dir failed: "+err.Error())
+		_ = setPendingOnErr(ld, job.InputPath, ctx, "ensure tmp dir failed: "+err.Error())
 		return err
 	}
 
@@ -280,7 +356,7 @@ func (o *Orchestrator) executeJob(ctx context.Context, job discovery.Job, sl slo
 		}
 	}()
 	if err != nil {
-		_ = ld.Set(job.InputPath, ledger.StatusPending, "", "upload failed: "+err.Error())
+		_ = setPendingOnErr(ld, job.InputPath, ctx, "upload failed: "+err.Error())
 		return err
 	}
 	if !isLocal {
@@ -289,16 +365,16 @@ func (o *Orchestrator) executeJob(ctx context.Context, job discovery.Job, sl slo
 		o.vlog("verifying md5 for %s", job.InputPath)
 		localMD5, err := fileMD5(job.InputPath)
 		if err != nil {
-			_ = ld.Set(job.InputPath, ledger.StatusPending, "", "local md5 failed: "+err.Error())
+			_ = setPendingOnErr(ld, job.InputPath, ctx, "local md5 failed: "+err.Error())
 			return err
 		}
 		remoteMD5, err := w.MD5(ctx, remoteInput)
 		if err != nil {
-			_ = ld.Set(job.InputPath, ledger.StatusPending, "", "remote md5 failed: "+err.Error())
+			_ = setPendingOnErr(ld, job.InputPath, ctx, "remote md5 failed: "+err.Error())
 			return err
 		}
 		if !strings.EqualFold(localMD5, remoteMD5) {
-			_ = ld.Set(job.InputPath, ledger.StatusPending, "", "md5 mismatch")
+			_ = setPendingOnErr(ld, job.InputPath, ctx, "md5 mismatch")
 			return fmt.Errorf("md5 mismatch for %s", job.InputPath)
 		}
 		o.vlog("md5 match for %s (%s)", job.InputPath, localMD5)
@@ -306,7 +382,11 @@ func (o *Orchestrator) executeJob(ctx context.Context, job discovery.Job, sl slo
 
 	cmd, err := renderCommand(node.Command, remoteInput, remoteOutput)
 	if err != nil {
-		_ = ld.Set(job.InputPath, ledger.StatusPending, "", "render command failed: "+err.Error())
+		_ = setPendingOnErr(ld, job.InputPath, ctx, "render command failed: "+err.Error())
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = ld.Set(job.InputPath, ledger.StatusPending, "", "interrupted")
 		return err
 	}
 
@@ -319,7 +399,7 @@ func (o *Orchestrator) executeJob(ctx context.Context, job discovery.Job, sl slo
 	o.ui.JobStage(sl.name, "starting")
 	pid, err = w.StartCommand(ctx, cmd, sl.pidFile, sl.exitFile, sl.stderrLog)
 	if err != nil {
-		_ = ld.Set(job.InputPath, ledger.StatusPending, "", "start command failed: "+err.Error())
+		_ = setPendingOnErr(ld, job.InputPath, ctx, "start command failed: "+err.Error())
 		return err
 	}
 	o.vlog("remote command started on %s with pid %d", node.Name, pid)
@@ -335,10 +415,17 @@ func (o *Orchestrator) executeJob(ctx context.Context, job discovery.Job, sl slo
 	o.ui.JobStage(sl.name, "encoding")
 	exitCode, err := w.WaitForExit(ctx, pid, sl.exitFile, sl.stderrLog, o.opts.PollInterval, o.ui.WorkerWriter(sl.name))
 	if err != nil {
-		_ = ld.Set(job.InputPath, ledger.StatusPending, "", "wait failed: "+err.Error())
+		_ = setPendingOnErr(ld, job.InputPath, ctx, "wait failed: "+err.Error())
 		return err
 	}
 	commandMayBeRunning = false
+	activeMu.Lock()
+	delete(active, job.InputPath)
+	activeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		_ = ld.Set(job.InputPath, ledger.StatusPending, "", "interrupted")
+		return err
+	}
 	if exitCode != 0 {
 		_ = ld.Set(job.InputPath, ledger.StatusPending, "", fmt.Sprintf("remote exit code %d", exitCode))
 		return fmt.Errorf("remote command exit code %d", exitCode)
@@ -346,12 +433,17 @@ func (o *Orchestrator) executeJob(ctx context.Context, job discovery.Job, sl slo
 
 	ok, err := w.FileExistsNonZero(ctx, remoteOutput)
 	if err != nil {
-		_ = ld.Set(job.InputPath, ledger.StatusPending, "", "verify output failed: "+err.Error())
+		_ = setPendingOnErr(ld, job.InputPath, ctx, "verify output failed: "+err.Error())
 		return err
 	}
 	if !ok {
 		err := fmt.Errorf("remote output %q missing or empty; encoder exited successfully but did not create the expected file (check the command template and output format options)", remoteOutput)
 		_ = ld.Set(job.InputPath, ledger.StatusPending, "", err.Error())
+		return err
+	}
+
+	if err := ctx.Err(); err != nil {
+		_ = ld.Set(job.InputPath, ledger.StatusPending, "", "interrupted")
 		return err
 	}
 
@@ -364,7 +456,11 @@ func (o *Orchestrator) executeJob(ctx context.Context, job discovery.Job, sl slo
 	o.vlog("downloading %s:%s to %s", node.Name, remoteOutput, job.OutputPath)
 	o.ui.JobStage(sl.name, "downloading")
 	if err := w.Download(ctx, remoteOutput, localTmp); err != nil {
-		_ = ld.Set(job.InputPath, ledger.StatusPending, "", "download failed: "+err.Error())
+		_ = setPendingOnErr(ld, job.InputPath, ctx, "download failed: "+err.Error())
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = ld.Set(job.InputPath, ledger.StatusPending, "", "interrupted")
 		return err
 	}
 	if err := os.Rename(localTmp, job.OutputPath); err != nil {
@@ -374,6 +470,10 @@ func (o *Orchestrator) executeJob(ctx context.Context, job discovery.Job, sl slo
 	o.vlog("download done for %s", job.OutputPath)
 
 	if o.opts.DeleteSource {
+		if err := ctx.Err(); err != nil {
+			_ = ld.Set(job.InputPath, ledger.StatusPending, "", "interrupted")
+			return err
+		}
 		if err := os.Remove(job.InputPath); err != nil && !os.IsNotExist(err) {
 			_ = ld.Set(job.InputPath, ledger.StatusFailed, node.Name, "delete source failed: "+err.Error())
 			return err
@@ -381,6 +481,14 @@ func (o *Orchestrator) executeJob(ctx context.Context, job discovery.Job, sl slo
 	}
 
 	return ld.Set(job.InputPath, ledger.StatusDone, node.Name, "")
+}
+
+func setPendingOnErr(ld jobLedger, jobPath string, ctx context.Context, fallbackMsg string) error {
+	msg := fallbackMsg
+	if ctx.Err() != nil {
+		msg = "interrupted"
+	}
+	return ld.Set(jobPath, ledger.StatusPending, "", msg)
 }
 
 func (o *Orchestrator) cleanKill(ctx context.Context, ld jobLedger, activeMu *sync.Mutex, active map[string]activeProc) {
@@ -404,11 +512,17 @@ func (o *Orchestrator) cleanKill(ctx context.Context, ld jobLedger, activeMu *sy
 			o.log("Warning: no pid available for interrupted job on %s", p.sl.node.Name)
 		} else if err := p.sl.w.SignalTERM(ctx, pid); err != nil {
 			o.log("Warning: failed to stop pid %d on %s: %v", pid, p.sl.node.Name, err)
-		} else {
-			remoteInput, remoteOutput := remoteJobPaths(p.sl.node.TmpDir, p.job)
-			if err := p.sl.w.Remove(ctx, p.part, remoteInput, remoteOutput, p.sl.pidFile, p.sl.exitFile, p.sl.stderrLog); err != nil {
-				o.log("Warning: failed to clean interrupted job on %s: %v", p.sl.node.Name, err)
-			}
+		}
+
+		remoteInput, remoteOutput := remoteJobPaths(p.sl.node.TmpDir, p.job)
+		removePaths := []string{remoteOutput, p.sl.pidFile, p.sl.exitFile, p.sl.stderrLog}
+		if !config.IsLocalAddress(p.sl.node.Address) {
+			removePaths = append([]string{p.part, remoteInput}, removePaths...)
+		}
+		if err := p.sl.w.Remove(ctx, removePaths...); err != nil {
+			o.log("Warning: failed to clean interrupted job on %s: %v", p.sl.node.Name, err)
+		}
+		if p.job.OutputPath != "" {
 			localTmp := p.job.OutputPath + ".tmp"
 			if err := os.Remove(localTmp); err != nil && !os.IsNotExist(err) {
 				o.log("Warning: failed to remove interrupted local temp file %s: %v", localTmp, err)
@@ -459,7 +573,11 @@ func (o *Orchestrator) buildSlots(ctx context.Context, cfg *config.Config) ([]sl
 		}
 		o.vlog("node %s heartbeat ok", n.Name)
 
-		cmdName := strings.Fields(n.Command)[0]
+		cmdName := extractExecutable(n.Command)
+		if cmdName == "" {
+			o.log("Skip node %s: empty command", n.Name)
+			continue
+		}
 		if err := w.CheckCommand(ctx, cmdName); err != nil {
 			o.log("Skip node %s: command %q not found: %v", n.Name, cmdName, err)
 			continue
@@ -492,6 +610,93 @@ func (o *Orchestrator) buildSlots(ctx context.Context, cfg *config.Config) ([]sl
 		}
 	}
 	return all, nil
+}
+
+func extractExecutable(command string) string {
+	s := strings.TrimSpace(command)
+	for s != "" {
+		unquotedStart := s[0] != '\'' && s[0] != '"'
+		tok, rest := nextShellToken(s)
+		if tok == "" {
+			return ""
+		}
+		if unquotedStart && isEnvAssignment(tok) {
+			s = strings.TrimSpace(rest)
+			continue
+		}
+		return tok
+	}
+	return ""
+}
+
+func isEnvAssignment(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	name := tok[:eq]
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func nextShellToken(s string) (string, string) {
+	s = strings.TrimLeft(s, " \t\r\n")
+	if s == "" {
+		return "", ""
+	}
+	var b strings.Builder
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			break
+		}
+		switch c {
+		case '\'':
+			i++
+			for i < len(s) && s[i] != '\'' {
+				b.WriteByte(s[i])
+				i++
+			}
+			if i < len(s) && s[i] == '\'' {
+				i++
+			}
+		case '"':
+			i++
+			for i < len(s) && s[i] != '"' {
+				if s[i] == '\\' && i+1 < len(s) {
+					i++
+				}
+				b.WriteByte(s[i])
+				i++
+			}
+			if i < len(s) && s[i] == '"' {
+				i++
+			}
+		case '\\':
+			if i+1 < len(s) {
+				i++
+				b.WriteByte(s[i])
+				i++
+			} else {
+				i++
+			}
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String(), s[i:]
 }
 
 func renderCommand(tpl, input, output string) (string, error) {

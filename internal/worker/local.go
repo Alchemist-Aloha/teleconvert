@@ -68,10 +68,7 @@ func (l *LocalWorker) IsProcessRunning(ctx context.Context, pid int) (bool, erro
 	if err == nil {
 		return true, nil
 	}
-	if errors.Is(err, os.ErrProcessDone) {
-		return false, nil
-	}
-	if strings.Contains(err.Error(), "no such process") {
+	if errors.Is(err, os.ErrProcessDone) || errors.Is(err, syscall.ESRCH) || strings.Contains(err.Error(), "no such process") {
 		return false, nil
 	}
 	return false, err
@@ -80,10 +77,12 @@ func (l *LocalWorker) IsProcessRunning(ctx context.Context, pid int) (bool, erro
 func (l *LocalWorker) UploadAtomic(ctx context.Context, localPath, remoteFinalPath string) (string, error) {
 	remotePart := remoteFinalPath + ".part"
 	if err := copyFile(localPath, remotePart); err != nil {
-		return "", err
+		_ = os.Remove(remotePart)
+		return remotePart, err
 	}
 	if err := os.Rename(remotePart, remoteFinalPath); err != nil {
-		return "", err
+		_ = os.Remove(remotePart)
+		return remotePart, err
 	}
 	return remotePart, nil
 }
@@ -93,41 +92,65 @@ func (l *LocalWorker) MD5(ctx context.Context, path string) (string, error) {
 }
 
 func (l *LocalWorker) StartCommand(ctx context.Context, command, pidFile, exitFile, stderrLog string) (int, error) {
-	if err := os.MkdirAll(filepath.Dir(stderrLog), 0o755); err != nil {
+	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	for _, p := range []string{stderrLog, pidFile, exitFile} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			return 0, err
+		}
+	}
+	for _, p := range []string{pidFile, exitFile} {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return 0, err
+		}
 	}
 	if l.vlog != nil {
 		l.vlog("executing local command: %s", command)
 	}
-	// Capture both output streams. HandBrakeCLI builds and user-provided
-	// wrapper scripts do not consistently emit progress on stderr.
-	wrapped := fmt.Sprintf("set -e; rm -f %s %s; nohup sh -c %s >%s 2>&1 </dev/null & pid=$!; echo $pid > %s",
-		shellQuote(pidFile),
-		shellQuote(exitFile),
-		shellQuote(command+"; ec=$?; echo $ec > "+shellQuote(exitFile)+"; exit $ec"),
-		shellQuote(stderrLog),
-		shellQuote(pidFile),
-	)
-	cmd := exec.CommandContext(ctx, "sh", "-c", wrapped)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return 0, fmt.Errorf("start local command: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	pid, err := l.ReadPID(ctx, pidFile)
+	logFile, err := os.OpenFile(stderrLog, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		return 0, err
 	}
-	if pid <= 0 {
-		return 0, errors.New("local pid file did not contain a valid pid")
+	// Capture both output streams. HandBrakeCLI builds and user-provided
+	// wrapper scripts do not consistently emit progress on stderr.
+	wrapped := command + "\nec=$?; echo $ec > " + shellQuote(exitFile) + "; exit $ec"
+	cmd := exec.Command("sh", "-c", wrapped)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	cmd.Stdin = nil
+	if err := cmd.Start(); err != nil {
+		_ = logFile.Close()
+		return 0, fmt.Errorf("start local command: %w", err)
 	}
+	_ = logFile.Close()
+
+	pid := cmd.Process.Pid
+	if err := os.WriteFile(pidFile, []byte(fmt.Sprintf("%d\n", pid)), 0o644); err != nil {
+		_ = signalTarget(-pid, syscall.SIGKILL)
+		_ = signalTarget(pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+		return 0, err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
 	return pid, nil
 }
 
 func (l *LocalWorker) WaitForExit(ctx context.Context, pid int, exitFile, stderrLog string, pollInterval time.Duration, stderrSink io.Writer) (int, error) {
+	if pollInterval <= 0 {
+		pollInterval = 2 * time.Second
+	}
 	var offset int64
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		if err := streamNewLog(stderrLog, stderrSink, &offset); err != nil {
 			return 0, err
 		}
@@ -185,16 +208,51 @@ func (l *LocalWorker) Remove(ctx context.Context, paths ...string) error {
 	return nil
 }
 
+func signalTarget(target int, sig syscall.Signal) error {
+	err := syscall.Kill(target, sig)
+	if errors.Is(err, syscall.ESRCH) {
+		return nil
+	}
+	return err
+}
+
+func targetAlive(target int) bool {
+	err := syscall.Kill(target, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
 func (l *LocalWorker) SignalTERM(ctx context.Context, pid int) error {
 	if pid <= 0 {
 		return nil
 	}
-	p, err := os.FindProcess(pid)
-	if err != nil {
+	err := syscall.Kill(-pid, syscall.SIGTERM)
+	if errors.Is(err, syscall.ESRCH) {
+		if err2 := signalTarget(pid, syscall.SIGTERM); err2 != nil {
+			return err2
+		}
+	} else if err != nil {
 		return err
 	}
-	if err := p.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
-		return err
+
+	deadline := time.Now().Add(5 * time.Second)
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+
+	for targetAlive(-pid) || targetAlive(pid) {
+		if time.Now().After(deadline) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			goto escalate
+		case <-ticker.C:
+		}
+	}
+
+escalate:
+	if targetAlive(-pid) || targetAlive(pid) {
+		_ = signalTarget(-pid, syscall.SIGKILL)
+		_ = signalTarget(pid, syscall.SIGKILL)
 	}
 	return nil
 }
