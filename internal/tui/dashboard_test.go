@@ -574,3 +574,227 @@ func TestHandleKeyInputBatchedAndEscapeSequences(t *testing.T) {
 	d.Close()
 	d.Close()
 }
+
+func TestMouseClickSelectsWorkerAndPaneFocus(t *testing.T) {
+	d := New(nil, &bytes.Buffer{})
+	for i := 0; i < 8; i++ {
+		d.RegisterWorker(fmt.Sprintf("node#%d", i), "node")
+	}
+
+	d.mu.Lock()
+	_ = d.renderFrameLocked(80, 24, time.Unix(100, 0))
+	workerThirdRow := d.layout.workers.contentTop + 2
+	eventsContentRow := d.layout.events.contentTop
+	outputContentRow := d.layout.output.contentTop
+	d.mu.Unlock()
+
+	// Click 3rd visible worker row (index 2).
+	d.handleKeyInput([]byte(fmt.Sprintf("\x1b[<0;12;%dM\x1b[<0;12;%dm", workerThirdRow, workerThirdRow)))
+	if d.selected != 2 {
+		t.Fatalf("after worker click selected = %d, want 2", d.selected)
+	}
+	if d.focusedPane != paneWorkers {
+		t.Fatalf("after worker click focusedPane = %v, want paneWorkers", d.focusedPane)
+	}
+
+	// Click inside Teleconvert output (Events) pane.
+	d.handleKeyInput([]byte(fmt.Sprintf("\x1b[<0;12;%dM\x1b[<0;12;%dm", eventsContentRow, eventsContentRow)))
+	if d.focusedPane != paneEvents {
+		t.Fatalf("after events click focusedPane = %v, want paneEvents", d.focusedPane)
+	}
+
+	// Click inside Encoder output pane.
+	d.handleKeyInput([]byte(fmt.Sprintf("\x1b[<0;12;%dM\x1b[<0;12;%dm", outputContentRow, outputContentRow)))
+	if d.focusedPane != paneOutput {
+		t.Fatalf("after output click focusedPane = %v, want paneOutput", d.focusedPane)
+	}
+}
+
+func TestMouseWheelScrollsSectionByLocation(t *testing.T) {
+	d := New(nil, &bytes.Buffer{})
+	for i := 0; i < 8; i++ {
+		d.RegisterWorker(fmt.Sprintf("node#%d", i), "node")
+	}
+	for i := 1; i <= 20; i++ {
+		d.Event("event-%02d", i)
+		_, _ = d.WorkerWriter("node#0").Write([]byte(fmt.Sprintf("enc-%02d\n", i)))
+	}
+
+	d.mu.Lock()
+	_ = d.renderFrameLocked(80, 24, time.Unix(100, 0))
+	workerRow := d.layout.workers.contentTop
+	eventsRow := d.layout.events.contentTop
+	outputRow := d.layout.output.contentTop
+	d.mu.Unlock()
+
+	// Wheel down over Workers scrolls viewport without moving selected, and stays pinned across renders.
+	d.handleKeyInput([]byte(fmt.Sprintf("\x1b[<65;15;%dM", workerRow)))
+	if d.workerOffset != 1 {
+		t.Fatalf("after worker wheel down offset = %d, want 1", d.workerOffset)
+	}
+	d.mu.Lock()
+	frameAfterWorkerScroll := d.renderFrameLocked(80, 24, time.Unix(100, 0))
+	workerThirdRow := d.layout.workers.contentTop + 2
+	d.mu.Unlock()
+	if d.workerOffset != 1 {
+		t.Fatalf("workerOffset snapped back after render: got %d, want 1", d.workerOffset)
+	}
+	if !strings.Contains(frameAfterWorkerScroll, "node#1") {
+		t.Fatalf("expected scrolled worker list to include node#1:\n%s", frameAfterWorkerScroll)
+	}
+
+	// Clicking 3rd visible worker row with offset=1 selects node#3.
+	d.handleKeyInput([]byte(fmt.Sprintf("\x1b[<0;15;%dM", workerThirdRow)))
+	if d.selected != 3 {
+		t.Fatalf("clicked worker at offset=1 row 3: selected = %d, want 3", d.selected)
+	}
+	// Reset selection to node#0 for encoder output test.
+	d.handleKeyInput([]byte("1"))
+
+	// Wheel up over Teleconvert output (Events) pane scrolls Events independently.
+	d.handleKeyInput([]byte(fmt.Sprintf("\x1b[<64;15;%dM", eventsRow)))
+	if d.eventScroll != mouseScrollStep {
+		t.Fatalf("after events wheel up eventScroll = %d, want %d", d.eventScroll, mouseScrollStep)
+	}
+	if d.workerByID["node#0"].scroll != 0 {
+		t.Fatalf("events wheel modified encoder scroll: %d", d.workerByID["node#0"].scroll)
+	}
+
+	// Anchored events scrollback stays anchored when a new event arrives.
+	prevTopEvent := ""
+	d.mu.Lock()
+	wrapped := d.wrappedEventsLocked()
+	prevWindow := scrolledWindow(wrapped, d.eventRows, d.eventScroll)
+	if len(prevWindow) > 0 {
+		prevTopEvent = prevWindow[0]
+	}
+	d.mu.Unlock()
+
+	d.Event("event-new")
+	d.mu.Lock()
+	afterWindow := scrolledWindow(d.wrappedEventsLocked(), d.eventRows, d.eventScroll)
+	eventsFrame := d.renderFrameLocked(80, 24, time.Unix(100, 0))
+	d.mu.Unlock()
+	if len(afterWindow) == 0 || afterWindow[0] != prevTopEvent {
+		t.Fatalf("events scrollback shifted after new event: got %#v, want top %q", afterWindow, prevTopEvent)
+	}
+	if !strings.Contains(eventsFrame, "Teleconvert output  [scrollback:") {
+		t.Fatalf("expected scrollback header for Events pane:\n%s", eventsFrame)
+	}
+
+	// Click Events pane to focus, then keyboard g/G navigates Events scrollback.
+	d.handleKeyInput([]byte(fmt.Sprintf("\x1b[<0;15;%dM", eventsRow)))
+	d.handleKeyInput([]byte("G"))
+	if d.eventScroll != 0 {
+		t.Fatalf("after G on focused Events pane eventScroll = %d, want 0", d.eventScroll)
+	}
+	d.handleKeyInput([]byte("g"))
+	if d.eventScroll == 0 {
+		t.Fatal("expected g on focused Events pane to jump to oldest event")
+	}
+
+	// Wheel up over Encoder output pane scrolls encoder output independently.
+	prevEventScroll := d.eventScroll
+	d.handleKeyInput([]byte(fmt.Sprintf("\x1b[<64;15;%dM", outputRow)))
+	if d.workerByID["node#0"].scroll != mouseScrollStep {
+		t.Fatalf("after output wheel up encoder scroll = %d, want %d", d.workerByID["node#0"].scroll, mouseScrollStep)
+	}
+	if d.eventScroll != prevEventScroll {
+		t.Fatalf("output wheel altered eventScroll: got %d, want %d", d.eventScroll, prevEventScroll)
+	}
+	d.handleKeyInput([]byte(fmt.Sprintf("\x1b[<65;15;%dM", outputRow)))
+	if d.workerByID["node#0"].scroll != 0 {
+		t.Fatalf("after output wheel down encoder scroll = %d, want 0", d.workerByID["node#0"].scroll)
+	}
+}
+
+func TestLegacyX10MouseSequenceConsumesPayloadWithoutLeakingKeys(t *testing.T) {
+	d := New(nil, &bytes.Buffer{})
+	for i := 0; i < 4; i++ {
+		d.RegisterWorker(fmt.Sprintf("node#%d", i), "node")
+	}
+	d.mu.Lock()
+	_ = d.renderFrameLocked(100, 24, time.Unix(100, 0))
+	workerSecondRow := d.layout.workers.contentTop + 1
+	d.mu.Unlock()
+
+	// Column 81 encodes as 32+81 = 113 ('q'); must NOT quit when part of X10 mouse sequence.
+	seq := []byte{0x1b, '[', 'M', 32, 32 + 81, byte(32 + workerSecondRow)}
+	d.handleKeyInput(seq)
+
+	select {
+	case <-d.Quit():
+		t.Fatal("X10 mouse payload byte 'q' must not trigger quit")
+	default:
+	}
+	if d.selected != 1 {
+		t.Fatalf("X10 click on 2nd worker selected = %d, want 1", d.selected)
+	}
+}
+
+func TestRetryActionButtonClickAndKeyShortcut(t *testing.T) {
+	d := New(nil, &bytes.Buffer{})
+	d.RegisterWorker("node#0", "node")
+
+	d.mu.Lock()
+	_ = d.renderFrameLocked(80, 24, time.Unix(100, 0))
+	inactiveBtn := d.layout.retryButton
+	d.mu.Unlock()
+
+	if inactiveBtn.active {
+		t.Fatal("retry button should be inactive when failed == 0")
+	}
+	d.handleKeyInput([]byte("r"))
+	d.handleKeyInput([]byte(fmt.Sprintf("\x1b[<0;%d;%dM", inactiveBtn.colStart, inactiveBtn.row)))
+	select {
+	case <-d.Retry():
+		t.Fatal("retry must not fire when failed == 0")
+	default:
+	}
+
+	d.JobStarted("node#0", "/media/fail.mp4")
+	d.JobFinished("node#0", errors.New("boom"))
+
+	d.mu.Lock()
+	narrowFrame := d.renderFrameLocked(40, 14, time.Unix(100, 0))
+	if !d.layout.retryButton.active {
+		d.mu.Unlock()
+		t.Fatalf("expected active retry button at 40x14:\n%s", narrowFrame)
+	}
+	wideFrame := d.renderFrameLocked(80, 24, time.Unix(100, 0))
+	btn := d.layout.retryButton
+	d.mu.Unlock()
+
+	if !strings.Contains(wideFrame, "[r] Retry failed (1)") {
+		t.Fatalf("expected active retry button label in header:\n%s", wideFrame)
+	}
+	if !btn.active || btn.row != 1 {
+		t.Fatalf("unexpected retry button region: %+v", btn)
+	}
+
+	// Clicking the header button triggers Retry().
+	d.handleKeyInput([]byte(fmt.Sprintf("\x1b[<0;%d;%dM", btn.colStart, btn.row)))
+	select {
+	case <-d.Retry():
+	default:
+		t.Fatal("expected click on retry button to emit retry signal")
+	}
+
+	// Pressing 'r' also triggers Retry().
+	d.handleKeyInput([]byte("r"))
+	select {
+	case <-d.Retry():
+	default:
+		t.Fatal("expected 'r' shortcut to emit retry signal")
+	}
+
+	// Marking retried job as queued clears the active failed count.
+	d.RetryQueued(1)
+	d.mu.Lock()
+	_ = d.renderFrameLocked(80, 24, time.Unix(100, 0))
+	afterBtn := d.layout.retryButton
+	d.mu.Unlock()
+	if afterBtn.active || d.failed != 0 {
+		t.Fatalf("expected failed count cleared and button inactive after RetryQueued; failed=%d btn=%+v", d.failed, afterBtn)
+	}
+}

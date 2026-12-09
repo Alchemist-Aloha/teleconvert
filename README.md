@@ -23,14 +23,14 @@ shows total completion and the current job and progress for each worker slot.
 Teleconvert lifecycle messages and raw encoder output appear in separate panes.
 
 ```
-┌─ TELECONVERT  [=========         ]  7/15 done  0 failed ────────────────────────┐
-┌─ Workers (↑/↓, j/k, tab or 1-9 to select) ──────────────────────────────────────┐
+┌─ TELECONVERT  [=========         ]  7/15 done  0 failed             [r] Retry ──┐
+┌─ Workers (click/↑↓/1-9 to select) ──────────────────────────────────────────────┐
 │ > remote         encoding   [==============]  42.3%  elapsed 01:23  video1.mkv  │
 │   remote         encoding   [====            ]  12.1%  elapsed 00:47  video2.mkv│
 │   local          idle                                                           │
 │   local          encoding   [=============== ]  78.5%  elapsed 02:07  video4.mkv│
 └─────────────────────────────────────────────────────────────────────────────────┘
-┌─ Teleconvert output ────────────────────────────────────────────────────────────┐
+┌─ Teleconvert output  [live] ────────────────────────────────────────────────────┐
 │ 14:23:01  remote:video1.mkv encoding started                                    │
 │ 14:23:15  local:video4.mkv encoding started                                     │
 │ 14:23:30  remote:video2.mkv encoding started                                    │
@@ -42,25 +42,30 @@ Teleconvert lifecycle messages and raw encoder output appear in separate panes.
 │ [14:23:01] 1: encoding started                                                  │
 │ [14:23:15] 1: sync: audio 0x1 -> audio 0x0, bitrate 160                         │
 └─────────────────────────────────────────────────────────────────────────────────┘
- PgUp/PgDn or u/d: scroll • g/G: oldest/live • q/Ctrl-C: clean shutdown
+ Click/wheel: select & scroll panes • r: retry failed • g/G: top/live • q/Ctrl-C: quit
 ```
 
-The top bar shows the queue title and overall progress. The **Workers** panel
+The top bar shows the queue title, overall progress, and a clickable
+`[r] Retry failed` action button whenever jobs have failed. The **Workers** panel
 lists each slot with a selection marker (`>` for the selected slot), node name,
 status, progress bar + percentage, elapsed time, and current file. The
-**Teleconvert output** panel logs lifecycle messages with timestamps. The
-**Encoder output** panel shows the raw encoder log for the currently selected
-worker, with scrollback support.
+**Teleconvert output** panel logs lifecycle messages with timestamps and
+scrollback. The **Encoder output** panel shows the raw encoder log for the
+currently selected worker, with scrollback support.
 
+- **Mouse click**: select a worker row, focus a pane (`Workers`, `Teleconvert output`, or `Encoder output`) for keyboard scrolling, or click `[r] Retry failed` in the header
+- **Mouse wheel**: scroll the section currently under the cursor (Workers viewport, Teleconvert output log, or selected Encoder output)
 - `↑` / `↓`, `j` / `k`, or `Tab`: select a worker slot
 - `1`–`9`: select a worker slot directly
-- `Page Up` / `Page Down` or `u` / `d`: scroll the selected encoder output
-- `g` / `Home`: jump to the oldest available encoder output
-- `G` / `End`: return to the live encoder output
+- `Page Up` / `Page Down` or `u` / `d`: scroll the focused pane
+- `g` / `Home`: jump to the oldest lines (or top) of the focused pane
+- `G` / `End`: return to the live view (or bottom) of the focused pane
+- `r` / `R`: re-queue failed jobs to the end of the pending queue (when failures exist)
 - `q` or `Ctrl-C`: stop active encoders cleanly and exit
 
-After all jobs finish, the interactive dashboard remains open for review until
-you press `Ctrl-C` or `q`. Non-interactive and redirected runs still exit
+After all jobs finish, the interactive dashboard remains open for review (and
+allows retrying failed jobs via `r` or clicking `[r] Retry failed`) until you
+press `Ctrl-C` or `q`. Non-interactive and redirected runs still exit
 automatically.
 
 ## Usage
@@ -168,6 +173,14 @@ curl -fLO https://github.com/Alchemist-Aloha/teleconvert/releases/latest/downloa
 sudo pacman -U teleconvert_linux_amd64.pkg.tar.zst
 ```
 
+AppImage (portable Linux binary, `amd64` or `arm64`):
+
+```bash
+curl -fLO https://github.com/Alchemist-Aloha/teleconvert/releases/latest/download/teleconvert_linux_amd64.AppImage
+chmod +x teleconvert_linux_amd64.AppImage
+./teleconvert_linux_amd64.AppImage -version
+```
+
 Verify downloads against `checksums.txt` from the same release if you like.
 
 ## Build
@@ -183,3 +196,14 @@ Build binaries and all packages for a version into `dist/`:
 go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.43.3
 ./dist.sh v1.2.0
 ```
+
+`dist.sh` also builds `.AppImage` packages for Linux (`amd64` and `arm64`) when `appimagetool` is available (set `APPIMAGETOOL` / `APPIMAGE_RUNTIME_DIR` if needed).
+
+## Documentation
+
+- [Technical Specification](docs/SPECS.md) — Complete system, CLI, protocol, TUI, and packaging specification
+- [Architecture Guide](docs/ARCHITECTURE.md) — Package boundaries, concurrency model, and invariants
+- [Configuration Guide](docs/CONFIGURATION.md) — YAML schema, `config` CLI usage, and encoder command recipes
+- [Testing Guide](docs/TESTING.md) — Running unit/race tests and synthetic test patterns
+- [Troubleshooting](docs/TROUBLESHOOTING.md) — Common SSH, discovery, encoder, and AppImage fixes
+- [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Security Policy](SECURITY.md)

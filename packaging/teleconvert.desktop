@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=teleconvert
+Comment=Distribute video conversion jobs across local and SSH workers
+Exec=teleconvert
+Icon=teleconvert
+Terminal=true
+Categories=AudioVideo;Video;

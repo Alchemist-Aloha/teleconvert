@@ -1172,3 +1172,253 @@ func TestCleanKillWithoutPIDStillCleansTempFiles(t *testing.T) {
 		t.Fatalf("unexpected ledger entry: %+v (ok=%v)", entry, ok)
 	}
 }
+
+func TestOrchestratorRetryFailedJobsMidRunAppendsToEndOfQueue(t *testing.T) {
+	tmpdir := t.TempDir()
+	inputDir := filepath.Join(tmpdir, "input")
+	if err := os.MkdirAll(inputDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a.mp4", "b.mp4", "c.mp4"} {
+		if err := os.WriteFile(filepath.Join(inputDir, name), []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfgPath := filepath.Join(tmpdir, "config.yaml")
+	cfgYAML := fmt.Sprintf(`nodes:
+  - name: "w1"
+    address: "localhost"
+    command: "ffmpeg -i {{.Input}} {{.Output}}"
+    max_concurrent: 1
+    tmp_dir: %q
+`, filepath.Join(tmpdir, "tmp"))
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var order []string
+	var aAttempts int
+	bStarted := make(chan struct{})
+	allowBFinish := make(chan struct{})
+
+	o := New(Options{
+		ConfigPath:    cfgPath,
+		InputPath:     inputDir,
+		PollInterval:  10 * time.Millisecond,
+		ContinueOnErr: true,
+	})
+	o.sigNotify = func(c chan<- os.Signal, sig ...os.Signal) {}
+	o.canPrompt = func() bool { return false }
+	o.workerFactory = func(node config.Node, vlog func(string, ...any)) worker.Worker {
+		return &flexWorker{
+			node: node,
+			startFunc: func(ctx context.Context, command, pidFile, exitFile, stderrLog string) (int, error) {
+				mu.Lock()
+				for _, name := range []string{"a.mp4", "b.mp4", "c.mp4"} {
+					if strings.Contains(command, name) {
+						order = append(order, name)
+						break
+					}
+				}
+				mu.Unlock()
+				return 1, nil
+			},
+			waitFunc: func(ctx context.Context, pid int, exitFile, stderrLog string, pollInterval time.Duration, stderrSink io.Writer) (int, error) {
+				mu.Lock()
+				cur := order[len(order)-1]
+				if cur == "a.mp4" {
+					aAttempts++
+					attempt := aAttempts
+					mu.Unlock()
+					if attempt == 1 {
+						return 1, nil
+					}
+					return 0, nil
+				}
+				mu.Unlock()
+				if cur == "b.mp4" {
+					close(bStarted)
+					<-allowBFinish
+				}
+				return 0, nil
+			},
+		}
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- o.Run(context.Background())
+	}()
+
+	<-bStarted
+	if !o.ui.TriggerRetry() {
+		close(allowBFinish)
+		t.Fatal("expected TriggerRetry to succeed after a.mp4 failed")
+	}
+	close(allowBFinish)
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Run failed after mid-run retry: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Run to finish")
+	}
+
+	mu.Lock()
+	gotOrder := append([]string(nil), order...)
+	mu.Unlock()
+	wantOrder := []string{"a.mp4", "b.mp4", "c.mp4", "a.mp4"}
+	if len(gotOrder) != len(wantOrder) {
+		t.Fatalf("execution order = %v, want %v", gotOrder, wantOrder)
+	}
+	for i := range wantOrder {
+		if gotOrder[i] != wantOrder[i] {
+			t.Fatalf("execution order[%d] = %q, want %q (full=%v)", i, gotOrder[i], wantOrder[i], gotOrder)
+		}
+	}
+
+	ld, err := ledger.New(inputDir)
+	if err != nil {
+		t.Fatalf("open ledger: %v", err)
+	}
+	for _, name := range []string{"a.mp4", "b.mp4", "c.mp4"} {
+		entry, ok := ld.Get(filepath.Join(inputDir, name))
+		if !ok || entry.Status != ledger.StatusDone {
+			t.Fatalf("expected %s done in ledger, got %+v (ok=%v)", name, entry, ok)
+		}
+	}
+}
+
+func TestOrchestratorRetryFailedJobsPostCompletion(t *testing.T) {
+	tmpdir := t.TempDir()
+	inputDir := filepath.Join(tmpdir, "input")
+	if err := os.MkdirAll(inputDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a.mp4", "b.mp4"} {
+		if err := os.WriteFile(filepath.Join(inputDir, name), []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfgPath := filepath.Join(tmpdir, "config.yaml")
+	cfgYAML := fmt.Sprintf(`nodes:
+  - name: "w1"
+    address: "localhost"
+    command: "ffmpeg -i {{.Input}} {{.Output}}"
+    max_concurrent: 1
+    tmp_dir: %q
+`, filepath.Join(tmpdir, "tmp"))
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var aAttempts int
+	var curJob string
+	var promptCalls atomic.Int32
+	failedPromptReady := make(chan struct{})
+	dismissPromptReady := make(chan struct{})
+	sigReady := make(chan chan<- os.Signal, 1)
+
+	o := New(Options{
+		ConfigPath:    cfgPath,
+		InputPath:     inputDir,
+		PollInterval:  10 * time.Millisecond,
+		ContinueOnErr: true,
+	})
+	o.sigNotify = func(c chan<- os.Signal, sig ...os.Signal) {
+		sigReady <- c
+	}
+	o.canPrompt = func() bool {
+		switch promptCalls.Add(1) {
+		case 1:
+			close(failedPromptReady)
+		case 2:
+			close(dismissPromptReady)
+		}
+		return true
+	}
+	o.workerFactory = func(node config.Node, vlog func(string, ...any)) worker.Worker {
+		return &flexWorker{
+			node: node,
+			startFunc: func(ctx context.Context, command, pidFile, exitFile, stderrLog string) (int, error) {
+				mu.Lock()
+				if strings.Contains(command, "a.mp4") {
+					curJob = "a.mp4"
+				} else {
+					curJob = "b.mp4"
+				}
+				mu.Unlock()
+				return 1, nil
+			},
+			waitFunc: func(ctx context.Context, pid int, exitFile, stderrLog string, pollInterval time.Duration, stderrSink io.Writer) (int, error) {
+				mu.Lock()
+				job := curJob
+				if job == "a.mp4" {
+					aAttempts++
+					attempt := aAttempts
+					mu.Unlock()
+					if attempt == 1 {
+						return 1, nil
+					}
+					return 0, nil
+				}
+				mu.Unlock()
+				return 0, nil
+			},
+		}
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- o.Run(context.Background())
+	}()
+
+	sigCh := <-sigReady
+	select {
+	case <-failedPromptReady:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for post-completion failed prompt")
+	}
+	if !o.ui.TriggerRetry() {
+		t.Fatal("expected TriggerRetry to succeed when a.mp4 failed post-completion")
+	}
+
+	select {
+	case <-dismissPromptReady:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for post-retry completion prompt")
+	}
+
+	// Dismiss the post-completion prompt once all jobs are done.
+	sigCh <- os.Interrupt
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("expected Run to succeed after post-completion retry, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Run to exit after dismissal")
+	}
+
+	mu.Lock()
+	gotAttempts := aAttempts
+	mu.Unlock()
+	if gotAttempts != 2 {
+		t.Fatalf("expected a.mp4 to run twice, ran %d times", gotAttempts)
+	}
+	ld, err := ledger.New(inputDir)
+	if err != nil {
+		t.Fatalf("open ledger: %v", err)
+	}
+	for _, name := range []string{"a.mp4", "b.mp4"} {
+		entry, ok := ld.Get(filepath.Join(inputDir, name))
+		if !ok || entry.Status != ledger.StatusDone {
+			t.Fatalf("expected %s done in ledger, got %+v (ok=%v)", name, entry, ok)
+		}
+	}
+}

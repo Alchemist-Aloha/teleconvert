@@ -18,6 +18,48 @@ import (
 
 const maxLogLines = 500
 
+const mouseScrollStep = 3
+
+type paneKind int
+
+const (
+	paneOutput paneKind = iota
+	paneWorkers
+	paneEvents
+)
+
+type paneRegion struct {
+	topRow     int
+	contentTop int
+	contentBot int
+	bottomRow  int
+	rows       int
+}
+
+func (r paneRegion) containsRow(y int) bool {
+	return r.topRow > 0 && y >= r.topRow && y <= r.bottomRow
+}
+
+type buttonRegion struct {
+	row      int
+	colStart int
+	colEnd   int
+	active   bool
+}
+
+func (b buttonRegion) contains(x, y int) bool {
+	return b.row > 0 && y == b.row && x >= b.colStart && x <= b.colEnd
+}
+
+type dashboardLayout struct {
+	width       int
+	height      int
+	workers     paneRegion
+	events      paneRegion
+	output      paneRegion
+	retryButton buttonRegion
+}
+
 var (
 	handBrakeTask   = regexp.MustCompile(`(?i)Encoding:\s*task\s+(\d+)\s+of\s+(\d+).*?(\d+(?:\.\d+)?)\s*%`)
 	handBrakeStatus = regexp.MustCompile(`(?i)^(?:Encoding|Scanning|Muxing):.*\d+(?:\.\d+)?\s*%`)
@@ -39,6 +81,7 @@ type Dashboard struct {
 	oldState    *term.State
 	stop        chan struct{}
 	quit        chan struct{}
+	retry       chan struct{}
 	redraw      chan struct{}
 	stopOnce    sync.Once
 	quitOnce    sync.Once
@@ -50,7 +93,14 @@ type Dashboard struct {
 	workers             []*workerState
 	workerByID          map[string]*workerState
 	selected            int
+	lastSelected        int
 	workerOffset        int
+	workerOffsetPinned  bool
+	focusedPane         paneKind
+	eventScroll         int
+	eventRows           int
+	eventWrapWidth      int
+	layout              dashboardLayout
 	lastFrame           []string
 	lastWidth           int
 	lastHeight          int
@@ -77,6 +127,7 @@ func New(in *os.File, out io.Writer) *Dashboard {
 		out:        out,
 		stop:       make(chan struct{}),
 		quit:       make(chan struct{}),
+		retry:      make(chan struct{}, 1),
 		redraw:     make(chan struct{}, 1),
 		workerByID: make(map[string]*workerState),
 	}
@@ -110,7 +161,7 @@ func (d *Dashboard) Start() {
 		d.mu.Unlock()
 		return
 	}
-	fmt.Fprint(d.out, "\x1b[?1049h\x1b[?25l")
+	fmt.Fprint(d.out, "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
 	d.mu.Unlock()
 	go d.readKeys()
 	d.renderWG.Add(1)
@@ -131,7 +182,7 @@ func (d *Dashboard) Close() {
 		}
 		d.render()
 		d.mu.Lock()
-		fmt.Fprint(d.out, "\x1b[?25h\x1b[?1049l")
+		fmt.Fprint(d.out, "\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[?1049l")
 		d.mu.Unlock()
 		if oldState != nil {
 			_ = term.Restore(int(d.in.Fd()), oldState)
@@ -140,6 +191,43 @@ func (d *Dashboard) Close() {
 }
 
 func (d *Dashboard) Quit() <-chan struct{} { return d.quit }
+
+func (d *Dashboard) Retry() <-chan struct{} { return d.retry }
+
+// TriggerRetry signals the orchestrator to re-queue failed jobs when at least
+// one job has failed. Returns false if there are no failed jobs to retry.
+func (d *Dashboard) TriggerRetry() bool {
+	d.mu.Lock()
+	triggered := d.triggerRetryLocked()
+	d.mu.Unlock()
+	if triggered {
+		d.requestRedraw()
+	}
+	return triggered
+}
+
+func (d *Dashboard) triggerRetryLocked() bool {
+	if d.failed <= 0 || d.retry == nil {
+		return false
+	}
+	select {
+	case d.retry <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// RetryQueued clears count failed entries from the dashboard header once the
+// orchestrator has moved them back to pending.
+func (d *Dashboard) RetryQueued(count int) {
+	if count <= 0 {
+		return
+	}
+	d.mu.Lock()
+	d.failed = max(0, d.failed-count)
+	d.mu.Unlock()
+	d.requestRedraw()
+}
 
 func (d *Dashboard) Interactive() bool {
 	d.mu.Lock()
@@ -159,12 +247,24 @@ func (d *Dashboard) Event(format string, args ...any) {
 	parts := splitDisplayLines(message)
 	timestamp := time.Now().Format("15:04:05") + "  "
 	d.mu.Lock()
+	addedWrapped := 0
 	for i, part := range parts {
 		prefix := strings.Repeat(" ", len(timestamp))
 		if i == 0 {
 			prefix = timestamp
 		}
-		d.events = appendLimited(d.events, prefix+part)
+		line := prefix + part
+		d.events = appendLimited(d.events, line)
+		if d.eventScroll > 0 {
+			if d.eventWrapWidth > 0 {
+				addedWrapped += len(wrapLine(line, d.eventWrapWidth))
+			} else {
+				addedWrapped++
+			}
+		}
+	}
+	if d.eventScroll > 0 && addedWrapped > 0 {
+		d.eventScroll = min(d.eventScroll+addedWrapped, d.maxEventScrollLocked(len(d.wrappedEventsLocked())))
 	}
 	if !d.interactive {
 		fmt.Fprintln(d.out, message)
@@ -273,7 +373,8 @@ func (d *Dashboard) renderLoop() {
 }
 
 func (d *Dashboard) readKeys() {
-	buf := make([]byte, 64)
+	buf := make([]byte, 256)
+	var pending []byte
 	for {
 		select {
 		case <-d.stop:
@@ -282,21 +383,48 @@ func (d *Dashboard) readKeys() {
 		}
 		n, err := d.in.Read(buf)
 		if err != nil {
+			if len(pending) > 0 {
+				d.handleKeyInput(pending)
+			}
 			return
 		}
-		d.handleKeyInput(buf[:n])
+		if len(pending) > 0 {
+			combined := make([]byte, len(pending)+n)
+			copy(combined, pending)
+			copy(combined[len(pending):], buf[:n])
+			rem := d.processInput(combined, false)
+			if len(rem) > 0 && len(rem) < 32 {
+				pending = append(pending[:0], rem...)
+			} else {
+				pending = pending[:0]
+			}
+		} else {
+			rem := d.processInput(buf[:n], false)
+			if len(rem) > 0 && len(rem) < 32 {
+				pending = append(pending[:0], rem...)
+			}
+		}
 	}
 }
 
 func (d *Dashboard) handleKeyInput(data []byte) {
+	d.processInput(data, true)
+}
+
+func (d *Dashboard) processInput(data []byte, flushIncomplete bool) []byte {
 	if len(data) == 0 {
-		return
+		return nil
 	}
 	d.mu.Lock()
 	changed := false
+	var remainder []byte
 	for i := 0; i < len(data); {
 		if data[i] == '\x1b' {
-			consumed, ok := d.handleEscapeSequence(data[i:])
+			consumed, incomplete, ok := d.handleEscapeSequence(data[i:], flushIncomplete)
+			if incomplete && !flushIncomplete {
+				remainder = data[i:]
+				break
+			}
 			if ok {
 				changed = true
 			}
@@ -306,6 +434,10 @@ func (d *Dashboard) handleKeyInput(data []byte) {
 		switch data[i] {
 		case 'q', '\x03':
 			d.quitOnce.Do(func() { close(d.quit) })
+		case 'r', 'R':
+			if d.triggerRetryLocked() {
+				changed = true
+			}
 		case 'j', '\t':
 			d.selectDelta(1)
 			changed = true
@@ -313,22 +445,24 @@ func (d *Dashboard) handleKeyInput(data []byte) {
 			d.selectDelta(-1)
 			changed = true
 		case 'u':
-			d.scrollSelected(max(1, d.outputRows-1))
+			d.scrollFocusedPageLocked(1)
 			changed = true
 		case 'd':
-			d.scrollSelected(-max(1, d.outputRows-1))
+			d.scrollFocusedPageLocked(-1)
 			changed = true
 		case 'g':
-			d.scrollSelectedToStart()
+			d.scrollFocusedToStartLocked()
 			changed = true
 		case 'G':
-			d.scrollSelectedToEnd()
+			d.scrollFocusedToEndLocked()
 			changed = true
 		default:
 			if data[i] >= '1' && data[i] <= '9' {
 				idx := int(data[i] - '1')
 				if idx < len(d.workers) {
 					d.selected = idx
+					d.lastSelected = idx
+					d.workerOffsetPinned = false
 					changed = true
 				}
 			}
@@ -339,69 +473,258 @@ func (d *Dashboard) handleKeyInput(data []byte) {
 	if changed {
 		d.requestRedraw()
 	}
+	return remainder
 }
 
-func (d *Dashboard) handleEscapeSequence(seq []byte) (int, bool) {
+func (d *Dashboard) handleEscapeSequence(seq []byte, flushIncomplete bool) (int, bool, bool) {
 	if len(seq) <= 1 {
-		return len(seq), false
+		if !flushIncomplete {
+			return 0, true, false
+		}
+		return len(seq), false, false
 	}
 	switch seq[1] {
 	case '[':
+		// Legacy X10/VT200 mouse protocol: ESC [ M Cb Cx Cy (3 raw bytes after M).
+		// Must be handled before generic CSI scanning so payload bytes are not parsed as keys.
+		if len(seq) > 2 && seq[2] == 'M' {
+			if len(seq) < 6 {
+				if !flushIncomplete {
+					return 0, true, false
+				}
+				return len(seq), false, false
+			}
+			cb := int(seq[3]) - 32
+			cx := int(seq[4]) - 32
+			cy := int(seq[5]) - 32
+			if (cb&3) == 3 && (cb&64) == 0 {
+				return 6, false, false
+			}
+			return 6, false, d.handleMouseEventLocked(cb, cx, cy, true)
+		}
+		// SGR extended mouse protocol: ESC [ < Cb ; Cx ; Cy M/m.
+		if len(seq) > 2 && seq[2] == '<' {
+			j := 3
+			for j < len(seq) && ((seq[j] >= '0' && seq[j] <= '9') || seq[j] == ';') {
+				j++
+			}
+			if j >= len(seq) {
+				if !flushIncomplete {
+					return 0, true, false
+				}
+				return len(seq), false, false
+			}
+			consumed := j + 1
+			if seq[j] != 'M' && seq[j] != 'm' {
+				return consumed, false, false
+			}
+			parts := strings.Split(string(seq[3:j]), ";")
+			if len(parts) != 3 {
+				return consumed, false, false
+			}
+			cb, err1 := strconv.Atoi(parts[0])
+			cx, err2 := strconv.Atoi(parts[1])
+			cy, err3 := strconv.Atoi(parts[2])
+			if err1 != nil || err2 != nil || err3 != nil {
+				return consumed, false, false
+			}
+			return consumed, false, d.handleMouseEventLocked(cb, cx, cy, seq[j] == 'M')
+		}
+
 		j := 2
 		for j < len(seq) && seq[j] >= 0x20 && seq[j] <= 0x3f {
 			j++
 		}
 		if j >= len(seq) {
-			return len(seq), false
+			if !flushIncomplete {
+				return 0, true, false
+			}
+			return len(seq), false, false
 		}
 		consumed := j + 1
 		switch string(seq[:consumed]) {
 		case "\x1b[B":
 			d.selectDelta(1)
-			return consumed, true
+			return consumed, false, true
 		case "\x1b[A", "\x1b[Z":
 			d.selectDelta(-1)
-			return consumed, true
+			return consumed, false, true
 		case "\x1b[5~":
-			d.scrollSelected(max(1, d.outputRows-1))
-			return consumed, true
+			d.scrollFocusedPageLocked(1)
+			return consumed, false, true
 		case "\x1b[6~":
-			d.scrollSelected(-max(1, d.outputRows-1))
-			return consumed, true
+			d.scrollFocusedPageLocked(-1)
+			return consumed, false, true
 		case "\x1b[H", "\x1b[1~":
-			d.scrollSelectedToStart()
-			return consumed, true
+			d.scrollFocusedToStartLocked()
+			return consumed, false, true
 		case "\x1b[F", "\x1b[4~":
-			d.scrollSelectedToEnd()
-			return consumed, true
+			d.scrollFocusedToEndLocked()
+			return consumed, false, true
 		default:
-			return consumed, false
+			return consumed, false, false
 		}
 	case 'O':
 		if len(seq) < 3 {
-			return len(seq), false
+			if !flushIncomplete {
+				return 0, true, false
+			}
+			return len(seq), false, false
 		}
 		switch seq[2] {
 		case 'A':
 			d.selectDelta(-1)
-			return 3, true
+			return 3, false, true
 		case 'B':
 			d.selectDelta(1)
-			return 3, true
+			return 3, false, true
 		case 'H':
-			d.scrollSelectedToStart()
-			return 3, true
+			d.scrollFocusedToStartLocked()
+			return 3, false, true
 		case 'F':
-			d.scrollSelectedToEnd()
-			return 3, true
+			d.scrollFocusedToEndLocked()
+			return 3, false, true
 		default:
-			return 3, false
+			return 3, false, false
 		}
 	default:
 		if seq[1] < 0x20 {
-			return 1, false
+			return 1, false, false
 		}
-		return 2, false
+		return 2, false, false
+	}
+}
+
+func (d *Dashboard) handleMouseEventLocked(cb, cx, cy int, isPress bool) bool {
+	if !isPress || (cb&32) != 0 {
+		return false
+	}
+	// Wheel events have bit 6 (64) set; low 2 bits encode 0=up, 1=down.
+	if (cb & 64) != 0 {
+		switch cb & 3 {
+		case 0: // wheel up
+			if d.layout.workers.containsRow(cy) {
+				d.scrollWorkersViewportLocked(-1)
+				return true
+			}
+			if d.layout.events.containsRow(cy) {
+				d.scrollEventsLocked(mouseScrollStep)
+				return true
+			}
+			if d.layout.output.containsRow(cy) {
+				d.scrollSelected(mouseScrollStep)
+				return true
+			}
+		case 1: // wheel down
+			if d.layout.workers.containsRow(cy) {
+				d.scrollWorkersViewportLocked(1)
+				return true
+			}
+			if d.layout.events.containsRow(cy) {
+				d.scrollEventsLocked(-mouseScrollStep)
+				return true
+			}
+			if d.layout.output.containsRow(cy) {
+				d.scrollSelected(-mouseScrollStep)
+				return true
+			}
+		}
+		return false
+	}
+
+	// Left click (low 2 bits == 0).
+	if (cb & 3) == 0 {
+		if d.layout.retryButton.contains(cx, cy) {
+			return d.triggerRetryLocked()
+		}
+		if d.layout.workers.containsRow(cy) {
+			d.focusedPane = paneWorkers
+			if cy >= d.layout.workers.contentTop && cy <= d.layout.workers.contentBot {
+				idx := d.workerOffset + (cy - d.layout.workers.contentTop)
+				if idx >= 0 && idx < len(d.workers) {
+					d.selected = idx
+					d.lastSelected = idx
+					d.workerOffsetPinned = false
+				}
+			}
+			return true
+		}
+		if d.layout.events.containsRow(cy) {
+			d.focusedPane = paneEvents
+			return true
+		}
+		if d.layout.output.containsRow(cy) {
+			d.focusedPane = paneOutput
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Dashboard) wrappedEventsLocked() []string {
+	if d.eventWrapWidth > 0 {
+		return wrapLogLines(d.events, d.eventWrapWidth)
+	}
+	return d.events
+}
+
+func (d *Dashboard) maxEventScrollLocked(wrappedLen int) int {
+	return max(0, wrappedLen-max(1, d.eventRows))
+}
+
+func (d *Dashboard) scrollEventsLocked(delta int) {
+	maxOff := d.maxEventScrollLocked(len(d.wrappedEventsLocked()))
+	d.eventScroll = min(max(0, d.eventScroll+delta), maxOff)
+}
+
+func (d *Dashboard) scrollEventsToStartLocked() {
+	d.eventScroll = d.maxEventScrollLocked(len(d.wrappedEventsLocked()))
+}
+
+func (d *Dashboard) scrollEventsToEndLocked() {
+	d.eventScroll = 0
+}
+
+func (d *Dashboard) scrollWorkersViewportLocked(delta int) {
+	d.workerOffsetPinned = true
+	rows := max(1, d.layout.workers.rows)
+	maxOff := max(0, len(d.workers)-rows)
+	d.workerOffset = min(max(0, d.workerOffset+delta), maxOff)
+}
+
+func (d *Dashboard) scrollFocusedPageLocked(dir int) {
+	switch d.focusedPane {
+	case paneEvents:
+		d.scrollEventsLocked(dir * max(1, d.eventRows-1))
+	case paneWorkers:
+		d.scrollWorkersViewportLocked(-dir * max(1, d.layout.workers.rows-1))
+	default:
+		d.scrollSelected(dir * max(1, d.outputRows-1))
+	}
+}
+
+func (d *Dashboard) scrollFocusedToStartLocked() {
+	switch d.focusedPane {
+	case paneEvents:
+		d.scrollEventsToStartLocked()
+	case paneWorkers:
+		d.workerOffsetPinned = true
+		d.workerOffset = 0
+	default:
+		d.scrollSelectedToStart()
+	}
+}
+
+func (d *Dashboard) scrollFocusedToEndLocked() {
+	switch d.focusedPane {
+	case paneEvents:
+		d.scrollEventsToEndLocked()
+	case paneWorkers:
+		d.workerOffsetPinned = true
+		rows := max(1, d.layout.workers.rows)
+		d.workerOffset = max(0, len(d.workers)-rows)
+	default:
+		d.scrollSelectedToEnd()
 	}
 }
 
@@ -446,6 +769,8 @@ func (d *Dashboard) selectDelta(delta int) {
 		return
 	}
 	d.selected = (d.selected + delta + len(d.workers)) % len(d.workers)
+	d.lastSelected = d.selected
+	d.workerOffsetPinned = false
 }
 
 func (d *Dashboard) render() {
@@ -475,8 +800,42 @@ func (d *Dashboard) render() {
 
 func (d *Dashboard) renderFrameLocked(width, height int, now time.Time) string {
 	var b strings.Builder
-	title := fmt.Sprintf("\x1b[1;36m TELECONVERT \x1b[0m  %s  %d/%d done  %d failed",
-		bar(d.done+d.failed, d.total, min(24, width/4)), d.done, d.total, d.failed)
+
+	prefix := "\x1b[1;36m TELECONVERT \x1b[0m  "
+	stats := fmt.Sprintf("  %d/%d done  %d failed", d.done, d.total, d.failed)
+	var btnLabel, btnStyled string
+	if d.failed > 0 {
+		btnLabel = fmt.Sprintf(" [r] Retry failed (%d) ", d.failed)
+		if width < 68 {
+			btnLabel = " [r] Retry "
+		}
+		btnStyled = "\x1b[1;30;43m" + btnLabel + "\x1b[0m"
+	} else {
+		btnLabel = " [r] Retry "
+		btnStyled = "\x1b[2m" + btnLabel + "\x1b[0m"
+	}
+	btnWidth := visibleWidth(btnLabel)
+	availForBar := width - visibleWidth(prefix) - visibleWidth(stats) - btnWidth - 1 - 2
+	barWidth := min(24, min(width/4, availForBar))
+	left := prefix + bar(d.done+d.failed, d.total, barWidth) + stats
+	if visibleWidth(left)+1+btnWidth > width {
+		left = truncateStyled(left, max(0, width-btnWidth-1))
+	}
+	gap := max(1, width-visibleWidth(left)-btnWidth)
+	var title string
+	if visibleWidth(left)+gap+btnWidth <= width {
+		title = left + strings.Repeat(" ", gap) + btnStyled
+		colStart := visibleWidth(left) + gap + 1
+		d.layout.retryButton = buttonRegion{
+			row:      1,
+			colStart: colStart,
+			colEnd:   colStart + btnWidth - 1,
+			active:   d.failed > 0,
+		}
+	} else {
+		title = left
+		d.layout.retryButton = buttonRegion{}
+	}
 	writeRow(&b, title, width)
 
 	// Three bordered sections consume six rows; reserve one row each for the
@@ -486,21 +845,55 @@ func (d *Dashboard) renderFrameLocked(width, height int, now time.Time) string {
 	remaining := contentRows - workerRows
 	eventRows := max(2, remaining/2)
 	outputRows := max(2, remaining-eventRows)
+
+	d.eventRows = eventRows
+	d.eventWrapWidth = max(1, width-2)
 	d.outputRows = outputRows
+	d.layout.width = width
+	d.layout.height = height
+	d.layout.workers = paneRegion{
+		topRow:     2,
+		contentTop: 3,
+		contentBot: 2 + workerRows,
+		bottomRow:  3 + workerRows,
+		rows:       workerRows,
+	}
+	d.layout.events = paneRegion{
+		topRow:     4 + workerRows,
+		contentTop: 5 + workerRows,
+		contentBot: 4 + workerRows + eventRows,
+		bottomRow:  5 + workerRows + eventRows,
+		rows:       eventRows,
+	}
+	d.layout.output = paneRegion{
+		topRow:     6 + workerRows + eventRows,
+		contentTop: 7 + workerRows + eventRows,
+		contentBot: 6 + workerRows + eventRows + outputRows,
+		bottomRow:  7 + workerRows + eventRows + outputRows,
+		rows:       outputRows,
+	}
 
 	if len(d.workers) == 0 {
 		d.selected = 0
+		d.lastSelected = 0
 		d.workerOffset = 0
+		d.workerOffsetPinned = false
 	} else {
+		if d.selected != d.lastSelected {
+			d.workerOffsetPinned = false
+		}
 		if d.selected < 0 {
 			d.selected = 0
 		} else if d.selected >= len(d.workers) {
 			d.selected = len(d.workers) - 1
 		}
-		if d.selected < d.workerOffset {
-			d.workerOffset = d.selected
-		} else if d.selected >= d.workerOffset+workerRows {
-			d.workerOffset = d.selected - workerRows + 1
+		d.lastSelected = d.selected
+		if !d.workerOffsetPinned {
+			if d.selected < d.workerOffset {
+				d.workerOffset = d.selected
+			} else if d.selected >= d.workerOffset+workerRows {
+				d.workerOffset = d.selected - workerRows + 1
+			}
 		}
 		maxOffset := max(0, len(d.workers)-workerRows)
 		if d.workerOffset > maxOffset {
@@ -511,12 +904,12 @@ func (d *Dashboard) renderFrameLocked(width, height int, now time.Time) string {
 		}
 	}
 
-	workerTitle := "Workers (↑/↓, j/k, tab or 1-9 to select)"
+	workerTitle := "Workers (click/↑↓/1-9 to select)"
 	if len(d.workers) > workerRows {
 		visibleEnd := min(len(d.workers), d.workerOffset+workerRows)
-		workerTitle = fmt.Sprintf("Workers [%d-%d/%d] (↑/↓, j/k, tab or 1-9 to select)", d.workerOffset+1, visibleEnd, len(d.workers))
+		workerTitle = fmt.Sprintf("Workers [%d-%d/%d] (click/↑↓/1-9 to select)", d.workerOffset+1, visibleEnd, len(d.workers))
 	}
-	writePanelTop(&b, workerTitle, width)
+	writePanelTopStyled(&b, workerTitle, width, d.focusedPane == paneWorkers)
 	for i := 0; i < workerRows; i++ {
 		idx := d.workerOffset + i
 		if idx >= len(d.workers) {
@@ -561,8 +954,14 @@ func (d *Dashboard) renderFrameLocked(width, height int, now time.Time) string {
 	}
 	writePanelBottom(&b, width)
 
-	writePanelTop(&b, "Teleconvert output", width)
-	writePanelTail(&b, wrapLogLines(d.events, width-2), eventRows, width)
+	wrappedEvents := d.wrappedEventsLocked()
+	d.eventScroll = min(max(0, d.eventScroll), d.maxEventScrollLocked(len(wrappedEvents)))
+	eventsTitle := "Teleconvert output  [live]"
+	if d.eventScroll > 0 {
+		eventsTitle = fmt.Sprintf("Teleconvert output  [scrollback: %d lines from live]", d.eventScroll)
+	}
+	writePanelTopStyled(&b, eventsTitle, width, d.focusedPane == paneEvents)
+	writePanelTail(&b, scrolledWindow(wrappedEvents, eventRows, d.eventScroll), eventRows, width)
 	writePanelBottom(&b, width)
 
 	selectedName := "none"
@@ -578,10 +977,10 @@ func (d *Dashboard) renderFrameLocked(width, height int, now time.Time) string {
 			selectedName += "  [live]"
 		}
 	}
-	writePanelTop(&b, "Encoder output — "+selectedName, width)
+	writePanelTopStyled(&b, "Encoder output — "+selectedName, width, d.focusedPane == paneOutput)
 	writePanelTail(&b, output, outputRows, width)
 	writePanelBottom(&b, width)
-	writeRow(&b, "\x1b[2m PgUp/PgDn or u/d: scroll • g/G: oldest/live • q/Ctrl-C: clean shutdown\x1b[0m", width)
+	writeRow(&b, "\x1b[2m Click/wheel: select & scroll panes • r: retry failed • g/G: top/live • q/Ctrl-C: quit\x1b[0m", width)
 	return b.String()
 }
 
@@ -853,6 +1252,28 @@ func writePanelTail(b *strings.Builder, lines []string, rows, width int) {
 	for i := len(lines) - start; i < rows; i++ {
 		writePanelRow(b, "", width)
 	}
+}
+
+func writePanelTopStyled(b *strings.Builder, title string, width int, focused bool) {
+	if !focused {
+		writePanelTop(b, title, width)
+		return
+	}
+	if width <= 2 {
+		writeRow(b, strings.Repeat("─", max(0, width)), width)
+		return
+	}
+	title = sanitizeUntrusted(title)
+	available := max(1, width-4)
+	if visibleWidth(title) > available {
+		if available > 1 {
+			title = truncateStyled(title, available-1) + "…"
+		} else {
+			title = truncateStyled(title, available)
+		}
+	}
+	label := " \x1b[1;36m" + title + "\x1b[0m "
+	writeRow(b, "┌"+label+strings.Repeat("─", max(0, width-2-visibleWidth(label)))+"┐", width)
 }
 
 func writePanelTop(b *strings.Builder, title string, width int) {

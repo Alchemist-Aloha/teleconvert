@@ -45,6 +45,27 @@ jobs:
         if: steps.nfpm-cache.outputs.cache-hit != 'true'
         run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.43.3
 
+      - name: Cache appimagetool and runtimes
+        id: appimage-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/appimagetool
+          key: appimagetool-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Install appimagetool and runtimes
+        if: steps.appimage-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/share/appimagetool"
+          curl -fsSL --retry 3 -o "$HOME/.local/share/appimagetool/appimagetool-x86_64.AppImage" \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "$HOME/.local/share/appimagetool/appimagetool-x86_64.AppImage"
+          curl -fsSL --retry 3 -o "$HOME/.local/share/appimagetool/runtime-x86_64" \
+            https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
+          curl -fsSL --retry 3 -o "$HOME/.local/share/appimagetool/runtime-aarch64" \
+            https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-aarch64
+
       - name: Build binaries and packages
         shell: bash
         run: |
@@ -53,7 +74,21 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             version="$GITHUB_REF_NAME"
           fi
-          ./dist.sh "$version"
+          APPIMAGETOOL="$HOME/.local/share/appimagetool/appimagetool-x86_64.AppImage" \
+          APPIMAGE_RUNTIME_DIR="$HOME/.local/share/appimagetool" \
+          REQUIRE_APPIMAGE=1 \
+            ./dist.sh "$version"
+
+      - name: Verify AppImage packages and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x dist/teleconvert_linux_amd64.AppImage
+          test -x dist/teleconvert_linux_arm64.AppImage
+          file dist/teleconvert_linux_amd64.AppImage | grep -qi 'x86-64'
+          file dist/teleconvert_linux_arm64.AppImage | grep -qi 'aarch64'
+          APPIMAGE_EXTRACT_AND_RUN=1 ./dist/teleconvert_linux_amd64.AppImage -version
+          (cd dist && sha256sum -c checksums.txt)
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v7

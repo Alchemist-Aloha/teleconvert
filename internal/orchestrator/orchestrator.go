@@ -41,6 +41,7 @@ type Orchestrator struct {
 	opts          Options
 	workerFactory func(config.Node, func(string, ...any)) worker.Worker
 	sigNotify     func(chan<- os.Signal, ...os.Signal)
+	canPrompt     func() bool
 	ui            *tui.Dashboard
 }
 
@@ -70,9 +71,10 @@ func New(opts Options) *Orchestrator {
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = 2 * time.Second
 	}
+	ui := tui.New(os.Stdin, os.Stdout)
 	return &Orchestrator{
 		opts: opts,
-		ui:   tui.New(os.Stdin, os.Stdout),
+		ui:   ui,
 		workerFactory: func(node config.Node, vlog func(string, ...any)) worker.Worker {
 			if config.IsLocalAddress(node.Address) {
 				return worker.NewLocal(node, vlog)
@@ -80,6 +82,7 @@ func New(opts Options) *Orchestrator {
 			return worker.NewSSH(node, vlog)
 		},
 		sigNotify: signal.Notify,
+		canPrompt: ui.Interactive,
 	}
 }
 
@@ -188,17 +191,34 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 
 	active := make(map[string]activeProc)
 	var activeMu sync.Mutex
-	results := make(chan jobResult, len(pending))
+	results := make(chan jobResult, max(len(pending), len(slots)))
 
 	inFlight := 0
 	nextIdx := 0
 	freeSlots := make([]slot, len(slots))
 	copy(freeSlots, slots)
 
-	failedCount := 0
+	totalJobs := len(pending)
+	var failedJobs []discovery.Job
 	var firstErr error
 	interrupted := false
 	abortedOnErr := false
+
+	requeueFailed := func() int {
+		if len(failedJobs) == 0 {
+			return 0
+		}
+		toRetry := failedJobs
+		failedJobs = nil
+		firstErr = nil
+		for _, j := range toRetry {
+			_ = ld.Set(j.InputPath, ledger.StatusPending, "", "")
+			pending = append(pending, j)
+		}
+		o.ui.RetryQueued(len(toRetry))
+		o.log("Re-queued %d failed job(s) to the end of the queue", len(toRetry))
+		return len(toRetry)
+	}
 
 	stopAndDrain := func() {
 		cancel()
@@ -212,51 +232,63 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		}
 	}
 
-	for nextIdx < len(pending) || inFlight > 0 {
-		if runCtx.Err() == nil {
-			for nextIdx < len(pending) && len(freeSlots) > 0 {
-				j := pending[nextIdx]
-				nextIdx++
-				sl := freeSlots[0]
-				freeSlots = freeSlots[1:]
-				inFlight++
-				go o.runJob(runCtx, j, sl, ld, &activeMu, active, results)
+	for {
+		for nextIdx < len(pending) || inFlight > 0 {
+			if runCtx.Err() == nil {
+				for nextIdx < len(pending) && len(freeSlots) > 0 {
+					j := pending[nextIdx]
+					nextIdx++
+					sl := freeSlots[0]
+					freeSlots = freeSlots[1:]
+					inFlight++
+					go o.runJob(runCtx, j, sl, ld, &activeMu, active, results)
+				}
+			}
+
+			select {
+			case sig := <-sigCh:
+				o.log("Received signal %s; performing clean shutdown...", sig)
+				interrupted = true
+				stopAndDrain()
+				goto loopDone
+			case <-o.ui.Quit():
+				o.log("Shutdown requested; stopping active encoders...")
+				interrupted = true
+				stopAndDrain()
+				goto loopDone
+			case <-runCtx.Done():
+				interrupted = true
+				stopAndDrain()
+				goto loopDone
+			case <-o.ui.Retry():
+				requeueFailed()
+			case res := <-results:
+				inFlight--
+				freeSlots = append(freeSlots, res.slot)
+				o.ui.JobFinished(res.slot.name, res.err)
+				if res.err != nil {
+					failedJobs = append(failedJobs, res.job)
+					if firstErr == nil {
+						firstErr = res.err
+					}
+					o.log("FAILED %s on %s: %v", res.job.InputPath, res.slot.name, res.err)
+					if !o.opts.ContinueOnErr {
+						abortedOnErr = true
+						stopAndDrain()
+						goto loopDone
+					}
+				} else {
+					o.log("Done %s -> %s", res.job.InputPath, res.job.OutputPath)
+				}
 			}
 		}
 
-		select {
-		case sig := <-sigCh:
-			o.log("Received signal %s; performing clean shutdown...", sig)
-			interrupted = true
-			stopAndDrain()
-			goto loopDone
-		case <-o.ui.Quit():
-			o.log("Shutdown requested; stopping active encoders...")
-			interrupted = true
-			stopAndDrain()
-			goto loopDone
-		case <-runCtx.Done():
-			interrupted = true
-			stopAndDrain()
-			goto loopDone
-		case res := <-results:
-			inFlight--
-			freeSlots = append(freeSlots, res.slot)
-			o.ui.JobFinished(res.slot.name, res.err)
-			if res.err != nil {
-				failedCount++
-				if firstErr == nil {
-					firstErr = res.err
-				}
-				o.log("FAILED %s on %s: %v", res.job.InputPath, res.slot.name, res.err)
-				if !o.opts.ContinueOnErr {
-					abortedOnErr = true
-					stopAndDrain()
-					goto loopDone
-				}
-			} else {
-				o.log("Done %s -> %s", res.job.InputPath, res.job.OutputPath)
-			}
+		if len(failedJobs) == 0 {
+			break
+		}
+		o.log("%d of %d jobs failed. Press r or click Retry to re-queue failed jobs, or Ctrl-C/q to close.", len(failedJobs), totalJobs)
+		if !o.waitForFailedAction(ctx, sigCh) || requeueFailed() == 0 {
+			break
 		}
 	}
 
@@ -270,24 +302,45 @@ loopDone:
 	if abortedOnErr {
 		return fmt.Errorf("job failed: %w", firstErr)
 	}
-	if failedCount > 0 {
-		o.log("%d of %d jobs failed. Press Ctrl-C or q to close the dashboard.", failedCount, len(pending))
-		o.waitForDismissal(ctx, sigCh)
-		return fmt.Errorf("%d of %d jobs failed: %w", failedCount, len(pending), firstErr)
+	if len(failedJobs) > 0 {
+		return fmt.Errorf("%d of %d jobs failed: %w", len(failedJobs), totalJobs, firstErr)
 	}
 	o.log("All jobs finished. Press Ctrl-C or q to close the dashboard.")
 	o.waitForDismissal(ctx, sigCh)
 	return nil
 }
 
+func (o *Orchestrator) isPromptable() bool {
+	if o.canPrompt != nil {
+		return o.canPrompt()
+	}
+	return o.ui.Interactive()
+}
+
 func (o *Orchestrator) waitForDismissal(ctx context.Context, sigCh <-chan os.Signal) {
-	if !o.ui.Interactive() {
+	if !o.isPromptable() {
 		return
 	}
 	select {
 	case <-o.ui.Quit():
 	case <-sigCh:
 	case <-ctx.Done():
+	}
+}
+
+func (o *Orchestrator) waitForFailedAction(ctx context.Context, sigCh <-chan os.Signal) bool {
+	if !o.isPromptable() {
+		return false
+	}
+	select {
+	case <-o.ui.Retry():
+		return true
+	case <-o.ui.Quit():
+		return false
+	case <-sigCh:
+		return false
+	case <-ctx.Done():
+		return false
 	}
 }
 
