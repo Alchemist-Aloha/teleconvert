@@ -194,7 +194,7 @@ Build binaries and all packages for a version into `dist/`:
 
 ```bash
 go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.43.3
-./dist.sh v1.2.0
+./dist.sh v1.3.0
 ```
 
 `dist.sh` also builds `.AppImage` packages for Linux (`amd64` and `arm64`) when `appimagetool` is available (set `APPIMAGETOOL` / `APPIMAGE_RUNTIME_DIR` if needed).

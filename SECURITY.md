@@ -6,8 +6,8 @@ Security fixes apply to the latest release series on `main`:
 
 | Version | Supported |
 |---|---|
-| `v1.2.x` / `main` | Yes |
-| `< v1.2.0` | No |
+| `v1.3.x` / `main` | Yes |
+| `< v1.3.0` | No |
 
 ---
 

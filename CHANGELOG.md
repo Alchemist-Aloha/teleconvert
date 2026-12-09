@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+---
+
+## [v1.3.0] - 2026-12-09
+
 ### Added
 - Mouse-enabled TUI overhaul (`internal/tui`, `internal/orchestrator`): SGR & X10 mouse click worker/pane selection, location-aware wheel scrolling across Workers, Teleconvert output (with new Events scrollback), and Encoder output panes, plus a clickable `[r] Retry failed` header button and `r`/`R` shortcut to append failed jobs to the end of the pending queue mid-run or post-completion.
 - Linux `amd64` (`x86_64`) and `arm64` (`aarch64`) `.AppImage` builds in `dist.sh` and `.github/workflows/build.yml` with `packaging/teleconvert.desktop`, `packaging/teleconvert.svg`, `$OWD`-preserving `AppRun`, checksum verification, and CI caching.

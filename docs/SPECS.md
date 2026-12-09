@@ -1,6 +1,6 @@
 # Teleconvert Technical Specification (`SPECS.md`)
 
-**Status:** Current (`main` / `v1.2.x` + post-v1.2.0 hardening & AppImage packaging)  
+**Status:** Current (`v1.3.0` / `main`)
 **Module:** `teleconvert` (`go 1.27.1`)  
 **License:** MIT  
 
@@ -87,7 +87,7 @@ Defined in `main.go`:
 | `-verbose`, `-v` | `bool` | `false` | Emit verbose diagnostic logs to dashboard / stdout |
 | `-local` | `bool` | `false` | Restrict execution to nodes where `config.IsLocalAddress(address)` is `true` |
 | `-poll-interval` | `duration` | `2s` | Poll interval for monitoring local/remote worker PIDs and logs |
-| `-version` | `bool` | `false` | Print `teleconvert <version>` (`v1.2.0` unless overridden via `-ldflags`) and exit `0` |
+| `-version` | `bool` | `false` | Print `teleconvert <version>` (`v1.3.0` unless overridden via `-ldflags`) and exit `0` |
 
 **Exit Codes:**
 - `0`: Version printed, or all discovered/pending jobs succeeded (or already marked `done` in ledger).
