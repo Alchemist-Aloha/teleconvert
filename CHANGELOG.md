@@ -16,6 +16,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Mouse-enabled TUI overhaul (`internal/tui`, `internal/orchestrator`): SGR & X10 mouse click worker/pane selection, location-aware wheel scrolling across Workers, Teleconvert output (with new Events scrollback), and Encoder output panes, plus a clickable `[r] Retry failed` header button and `r`/`R` shortcut to append failed jobs to the end of the pending queue mid-run or post-completion.
 - Linux `amd64` (`x86_64`) and `arm64` (`aarch64`) `.AppImage` builds in `dist.sh` and `.github/workflows/build.yml` with `packaging/teleconvert.desktop`, `packaging/teleconvert.svg`, `$OWD`-preserving `AppRun`, checksum verification, and CI caching.
 - Comprehensive project documentation: `docs/SPECS.md`, `docs/ARCHITECTURE.md`, `docs/CONFIGURATION.md`, `docs/TESTING.md`, `docs/TROUBLESHOOTING.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, and `SECURITY.md`.
+- Added root `LICENSE` file (MIT).
+
+### Changed
+- Added native Linux package installation instructions (`.deb`, `.rpm`, `.pkg.tar.zst`, `.AppImage`) to `README.md`.
+- Cleaned up completed implementation plan and design spec files from `docs/superpowers/`.
 
 ### Fixed
 - **Config (`internal/config`):** Fixed `IsLocalAddress` handling of bracketed IPv6 loopback (`[::1]`, `[::1]:port`), added Go `text/template` syntax/execution/AST field validation in `Config.Validate()`, and cleaned up temporary files when `Save` rename fails.
@@ -28,7 +33,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [v1.2.0]
+## [v1.2.0] - 2026-09-30
 
 ### Added
 - `teleconvert config` CLI subcommands (`list`, `add`, `set`, `remove`) for viewing and editing worker nodes atomically.
@@ -40,7 +45,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [v1.1.0]
+## [v1.1.0] - 2026-08-14
 
 ### Added
 - `-local` CLI flag to restrict conversion jobs to local machine nodes.
@@ -51,9 +56,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [v1.0.0]
+## [v1.0.0] - 2026-07-29
 
 ### Added
 - Initial release (`v1.0.0`) with `-version` flag, `install.sh` checksum-verified installer, and MIT License.
 - Interactive alternate-screen TUI dashboard (`internal/tui`) with differential rendering, HandBrake/FFmpeg progress parsing, scrollback, and keyboard navigation.
 - Distributed local and SSH job orchestration (`internal/orchestrator`) with direct-source execution for local workers, deterministic SHA-256 remote job IDs, atomic `rsync` uploads with MD5 verification, per-source-directory `.teleconvert_status.json` ledgers (`internal/ledger`), and process-group `SIGTERM`/`SIGKILL` shutdown cleanup.
+
+[Unreleased]: https://github.com/Alchemist-Aloha/teleconvert/compare/v1.3.0...HEAD
+[v1.3.0]: https://github.com/Alchemist-Aloha/teleconvert/compare/v1.2.0...v1.3.0
+[v1.2.0]: https://github.com/Alchemist-Aloha/teleconvert/compare/v1.1.0...v1.2.0
+[v1.1.0]: https://github.com/Alchemist-Aloha/teleconvert/compare/v1.0.0...v1.1.0
+[v1.0.0]: https://github.com/Alchemist-Aloha/teleconvert/releases/tag/v1.0.0
